@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/Kishonti-Opensource/gfxbench.git",
   "revision": "89aa956f43836798d1eaaab8ec32d3dc8b02eead",
-  "fork_repository": "https://github.com/Droid-VM/gfxbench.git",
+  "fork_repository": "https://github.com/Droid-VM-UniXNU/gfxbench.git",
   "fork_branch": "wip/hackintosh",
   "fork_revision": "019c95f81a8072456f1373bb434ee18f98a141a9",
   "product": "GFXBench Metal",

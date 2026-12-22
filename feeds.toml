@@ -23,13 +23,13 @@ ref = "main"
 commit = "5f3a37cec0c3fc4234b10726b25489a55f0d77ef"
 steps = ["kernel"]
 
-# ownervisor, the debug shell (github.com/Droid-VM/ownervisor): the service manager with ownerctl and ownertest, the shell it
+# ownervisor, the debug shell (github.com/Droid-VM-UniXNU/ownervisor): the service manager with ownerctl and ownertest, the shell it
 # serves (applebox, dropbear, zsh, debugserver, libimobiledevice) and its built-in services (ssh, serial-shell). The board keeps
 # what starts it (package/DroidVMLaunchPolicy.c) and what puts it into the Data seed (scripts/add-ownervisor-data.py);
 # scripts/build-droidvm-ownervisor.py builds it from kits/ownervisor and trusts it.
 [[source]]
 name = "ownervisor"
 kind = "kit"
-git = "https://github.com/Droid-VM/ownervisor.git"
+git = "https://github.com/Droid-VM-UniXNU/ownervisor.git"
 ref = "main"
 commit = "65fc2c7037f494a238f4263f528a68ff21e87406"

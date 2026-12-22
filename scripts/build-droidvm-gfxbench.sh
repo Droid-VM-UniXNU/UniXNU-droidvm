@@ -5,7 +5,7 @@ usage() {
     cat <<'EOF'
 Usage: build-droidvm-gfxbench.sh SOURCE_DIR OUTPUT_DIR TREE_ROOT
 
-Builds the pinned GFXBench Metal iOS app from a source checkout: Droid-VM/gfxbench
+Builds the pinned GFXBench Metal iOS app from a source checkout: Droid-VM-UniXNU/gfxbench
 at FORK_REVISION (the compatibility changes committed), or upstream at
 PINNED_REVISION, to which the packaged compatibility patch is applied if needed.
 The checkout is never cleaned or reset. Requires macOS, Xcode, CMake, and the
@@ -34,7 +34,7 @@ TREE_ROOT=$(cd "$3" && pwd -P)
 PACKAGE_DIR="$DEVICE_ROOT/package/gfxbench"
 PATCH_FILE="$PACKAGE_DIR/compat.patch"
 PINNED_REVISION=89aa956f43836798d1eaaab8ec32d3dc8b02eead
-# Droid-VM/gfxbench wip/hackintosh: PINNED_REVISION with the changes in compat.patch, as commits
+# Droid-VM-UniXNU/gfxbench wip/hackintosh: PINNED_REVISION with the changes in compat.patch, as commits
 # (compat.patch is `git diff PINNED_REVISION FORK_REVISION`).
 FORK_REVISION=019c95f81a8072456f1373bb434ee18f98a141a9
 PINNED_PATCH_SHA256=11ead0be0bded4f7a8ce6337effb8db69e83f52b1e36498419b0d3b42c268452
@@ -57,10 +57,10 @@ ACTUAL_PATCH_SHA256=$(shasum -a 256 "$PATCH_FILE" | awk '{print $1}')
 [[ "$ACTUAL_PATCH_SHA256" == "$PINNED_PATCH_SHA256" ]] || die 'compat.patch does not match the pinned package metadata'
 
 if [[ "$ACTUAL_REVISION" == "$FORK_REVISION" ]]; then
-    git -C "$SOURCE_DIR" diff --quiet HEAD -- || die 'the Droid-VM/gfxbench checkout has uncommitted changes'
-    printf 'Droid-VM/gfxbench %s: the compatibility changes are committed.\n' "$FORK_REVISION"
+    git -C "$SOURCE_DIR" diff --quiet HEAD -- || die 'the Droid-VM-UniXNU/gfxbench checkout has uncommitted changes'
+    printf 'Droid-VM-UniXNU/gfxbench %s: the compatibility changes are committed.\n' "$FORK_REVISION"
 elif [[ "$ACTUAL_REVISION" != "$PINNED_REVISION" ]]; then
-    die "expected source revision $FORK_REVISION (Droid-VM/gfxbench) or $PINNED_REVISION (upstream), got $ACTUAL_REVISION"
+    die "expected source revision $FORK_REVISION (Droid-VM-UniXNU/gfxbench) or $PINNED_REVISION (upstream), got $ACTUAL_REVISION"
 elif git -C "$SOURCE_DIR" apply --reverse --check "$PATCH_FILE" >/dev/null 2>&1; then
     printf 'Compatibility patch is already applied.\n'
 elif git -C "$SOURCE_DIR" apply --check "$PATCH_FILE" >/dev/null 2>&1; then
@@ -176,7 +176,7 @@ info.update({
 plist_path.write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_XML, sort_keys=True))
 provenance = {
     'source_repository': 'https://github.com/Kishonti-Opensource/gfxbench.git',
-    'fork_repository': 'https://github.com/Droid-VM/gfxbench.git',
+    'fork_repository': 'https://github.com/Droid-VM-UniXNU/gfxbench.git',
     'source_revision': sys.argv[3],
     'compatibility_patch_sha256': sys.argv[4],
     'product': 'GFXBench Metal',

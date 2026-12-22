@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the debug shell for this guest and trust it: ownervisor (the owner service manager, with ownerctl and ownertest),
 the shell it serves (applebox, dropbear, zsh, debugserver, libimobiledevice) and its built-in services (ssh, serial-shell)
--- github.com/Droid-VM/ownervisor; feeds.toml pins it, unixnu fetch puts it at kits/ownervisor of the tree.
+-- github.com/Droid-VM-UniXNU/ownervisor; feeds.toml pins it, unixnu fetch puts it at kits/ownervisor of the tree.
 
   build-droidvm-ownervisor.py TREE_ROOT          OWNERVISOR=DIR takes another checkout of ownervisor instead of kits/ownervisor
 
@@ -30,6 +30,6 @@ for replaced in ('ownervisor', 'applebox', 'dropbear', 'zsh', 'debugserver', 'li
     (extra / f'{replaced}.json').unlink(missing_ok=True)
 (extra / 'debug-shell.json').write_text(json.dumps(
     {'cdhashes': list(built['binaries'].values()), 'category': 3, 'binaries': sorted(built['binaries']),
-     'source': 'github.com/Droid-VM/ownervisor: ' + '; '.join(f'{k} {v}' for k, v in built['sources'].items())},
+     'source': 'github.com/Droid-VM-UniXNU/ownervisor: ' + '; '.join(f'{k} {v}' for k, v in built['sources'].items())},
     indent=2) + '\n')
 print('debug shell trusted:', ', '.join(f'{name} {cdhash[:8]}' for name, cdhash in built['binaries'].items()))

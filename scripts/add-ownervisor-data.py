@@ -60,7 +60,7 @@ def main():
             bin_dir, daemon_dir = mount / 'ngpu/bin', mount / 'ngpu/daemons'
             if not bin_dir.is_dir() or not (bin_dir / 'adrenoprobed').is_file():
                 sys.exit('BASE has no ngpu/bin/adrenoprobed; stage the GPU plugin first (add-gpu-plugin-data.py)')
-            # The debug shell (github.com/Droid-VM/ownervisor, scripts/build-droidvm-ownervisor.py): ownervisor, ownerctl and
+            # The debug shell (github.com/Droid-VM-UniXNU/ownervisor, scripts/build-droidvm-ownervisor.py): ownervisor, ownerctl and
             # ownertest, the shell -- applebox, dropbear, zsh, debugserver, libimobiledevice with a link per tool -- and its
             # built-in services (dropbear = ssh on port 2222, selftest, serial-shell defined but not started: on this board
             # /dev/console is a sink until XNU's console is wired to a UART the app shows), laid out as they go in.

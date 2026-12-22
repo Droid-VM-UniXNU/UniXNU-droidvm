@@ -20,7 +20,7 @@ Steps, in order:
   kernel     unixnu build kernel
   package    unixnu build package (UniXNU.efi) and DarwinBoot.efi
   tools      the debug shell (ownervisor with applebox, dropbear, zsh, debugserver, libimobiledevice and its services, from
-             github.com/Droid-VM/ownervisor) and the board's own tools (toybox, gfxprobe, lsdiag, ipatool)
+             github.com/Droid-VM-UniXNU/ownervisor) and the board's own tools (toybox, gfxprobe, lsdiag, ipatool)
   plugin     the Metal plugin (AdrenoMetal frontend, metal2vulkan, Turnip)
   data       the plugin, the debug shell and the owner tools staged into the Data seed, grown to --data-gib
   trust      the owner trust bundle (plugin, tools, the original modules)
@@ -44,7 +44,7 @@ DEVICE = Path(__file__).resolve().parents[1]
 STEPS = ['setup', 'volumes', 'policies', 'data-base', 'reference', 'kernel', 'package', 'tools', 'plugin', 'data', 'trust',
          'payload', 'images']
 # The owner tools, in build order: each writes build/<name>/... and build/owner-trust-extra/<name>.json. ownervisor is the
-# debug shell (github.com/Droid-VM/ownervisor): the manager, applebox, dropbear, zsh, debugserver, libimobiledevice, services.
+# debug shell (github.com/Droid-VM-UniXNU/ownervisor): the manager, applebox, dropbear, zsh, debugserver, libimobiledevice, services.
 TOOLS = ['ownervisor', 'toybox', 'gfxprobe', 'lsdiag', 'ipatool']
 # What a member of the IPSW is called (board.toml [ipsw.sha256] pins both).
 OS_DMG, SYSTEMOS_DMG = '044-76040-038.dmg', '044-76034-038.dmg'

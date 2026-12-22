@@ -2,7 +2,7 @@
 
 This package builds the pinned GFXBench 5.0.0 Metal iOS app from a local source checkout. It is a local port, not an official GFXBench release or score.
 
-The source checkout is Droid-VM/gfxbench at `fork_revision` in `source-pin.json` (branch `wip/hackintosh`: upstream's pinned revision with the changes in `compat.patch`, as commits), or upstream at `revision`, to which the script applies `compat.patch` (`git diff revision fork_revision`).
+The source checkout is Droid-VM-UniXNU/gfxbench at `fork_revision` in `source-pin.json` (branch `wip/hackintosh`: upstream's pinned revision with the changes in `compat.patch`, as commits), or upstream at `revision`, to which the script applies `compat.patch` (`git diff revision fork_revision`).
 
 The iPad orientations follow the panel at run time: the two landscape ones on an iPad, portrait and upside-down on the guest, whose panel is wide in portrait (1366x1024). One build serves both. The compatibility changes in `compat.patch` include the corporate Metal 5.0 test list; the build script applies them without resetting or cleaning the checkout. It runs the repository's `scripts/build-3rdparty.sh` before `scripts/build.sh`.
 
@@ -26,7 +26,7 @@ Stage the signed/trusted app in `ngpu/apps`, then use `lsdiag owner-install` to 
 scripts/package-gfxbench-ipa.sh /path/to/output/GFXBench.app /path/to/ipa
 ```
 
-It zips `Payload/GFXBench.app` without changing it, so the IPA's app is the guest's (same CDHash, same entitlements). On a real iPad or iPhone (iOS 17 or later; Metal, arm64), a sideloading tool (Sideloadly, AltStore, …) re-signs it with the user's certificate and its provisioning profile's entitlements, which leaves out the guest's private ones. With the bundled data (2.6 GiB) the IPA zips to about 1.53 GiB, under GitHub's 2 GiB asset limit; a larger one would also be cut into 1.9 GiB parts (`cat NAME.part-* > NAME`). The Droid-VM/gfxbench releases carry the IPA.
+It zips `Payload/GFXBench.app` without changing it, so the IPA's app is the guest's (same CDHash, same entitlements). On a real iPad or iPhone (iOS 17 or later; Metal, arm64), a sideloading tool (Sideloadly, AltStore, …) re-signs it with the user's certificate and its provisioning profile's entitlements, which leaves out the guest's private ones. With the bundled data (2.6 GiB) the IPA zips to about 1.53 GiB, under GitHub's 2 GiB asset limit; a larger one would also be cut into 1.9 GiB parts (`cat NAME.part-* > NAME`). The Droid-VM-UniXNU/gfxbench releases carry the IPA.
 
 ## Guest validation status
 
