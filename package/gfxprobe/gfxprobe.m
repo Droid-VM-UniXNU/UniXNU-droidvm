@@ -3101,8 +3101,10 @@ static int adrenoProbe(unsigned seconds) {
     kr = IOServiceClose(l.connection);
     for (unsigned i = 0; i < 40 && !kr; i++) {
         kr = adOpen(&l);
+        // Each connection has a range of addresses of its own (the host's slice for its context).
+        if (!kr) kr = adCall(&l, NativeAdrenoMethodGetDeviceInfo, NULL, 0, &info, sizeof info);
         if (!kr) kr = adAlloc(&l, 65536, &ib);
-        if (!kr) kr = adGpuMap(&l, &ib);
+        if (!kr) kr = adGpuMapAt(&l, &ib, info.va_start);
         kern_return_t closed = IOServiceClose(l.connection);
         if (!kr) kr = closed;
     }

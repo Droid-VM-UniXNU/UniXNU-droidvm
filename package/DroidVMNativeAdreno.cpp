@@ -29,6 +29,8 @@ extern "C" {
 // For peek.py. Connections now, opened, BOs allocated, imported, given a GPU address, submissions, queues moved to another priority,
 // refusals; then the last refusal's method, status and input size.
 volatile uint64_t droidvm_adreno_stats[8], droidvm_adreno_last_refusal[3];
+// Each method's calls and the microseconds spent in them, by its number ([0]: numbers beyond the table).
+volatile uint64_t droidvm_adreno_methods[24][2];
 }
 
 namespace {
@@ -81,9 +83,13 @@ struct Bo {
 };
 struct Connection {
     IOUserClient *client;              // the key of its DRM context (droidvm_virtgpu_call)
-    IOLock *lock;                      // everything below; a fence wait sleeps without it
+    IOLock *lock;                      // everything below; held across calls to the device (a BO freed waits for its answer)
+    // What a fence wait and GetStatus look at, with which they need not wait for a method that holds `lock`: closed, waiters, ring and
+    // the fences' numbers. Written with both locks held. Never held across a call.
+    IOLock *fenceLock;
     bool closed;
-    uint32_t waiters;
+    uint32_t waiters;                  // calls that use the context without `lock`; a close waits for them
+    uint32_t ring;                     // the queue's
     volatile uint8_t *shmem;           // msm_shmem: the host's sequence number, where it answers, and its error counters
     uint32_t seqno, submitFence, nextBlob;
     Queue queue;
@@ -164,6 +170,7 @@ IOReturn start(Connection *c) {
     c->queue = {0, priorities(c) - 1, 0};   // the lowest priority is the host's default
     if ((status = ioctlSimple(c, MsmSubmitqueueNew, &c->queue, sizeof c->queue))) return status;
     c->wantPriority = c->queue.priority;
+    c->ring = c->queue.priority + 1;
     return kIOReturnSuccess;
 }
 
@@ -171,9 +178,9 @@ IOReturn start(Connection *c) {
 // other's work, and the ABI's submissions run in order.
 void moveQueue(Connection *c) {
     if (c->wantPriority == c->queue.priority && c->wantFlags == c->queue.flags) return;
-    const uint32_t ring = c->queue.priority + 1, next = c->wantPriority + 1;
+    const uint32_t next = c->wantPriority + 1;
     if (c->lastFence > c->fenceBase) {
-        const droidvm_virtgpu_wait_fence idle = {ring, 0, c->lastFence - c->fenceOffset, 0};
+        const droidvm_virtgpu_wait_fence idle = {c->ring, 0, c->lastFence - c->fenceOffset, 0};
         if (virtgpu(c, DROIDVM_VIRTGPU_WAIT_FENCE, &idle, sizeof idle, nullptr, 0)) return;
     }
     Queue made = {c->wantFlags, c->wantPriority, 0};
@@ -184,8 +191,11 @@ void moveQueue(Connection *c) {
     uint32_t old = c->queue.id;
     (void)ioctlSimple(c, MsmSubmitqueueClose, &old, sizeof old);
     c->queue = {c->wantFlags, c->wantPriority, made.id};
+    IOLockLock(c->fenceLock);
+    c->ring = next;
     c->fenceBase = c->lastFence;
     c->fenceOffset = c->lastFence - c->ringLast[next];
+    IOLockUnlock(c->fenceLock);
     count(6);
 }
 
@@ -285,40 +295,61 @@ IOReturn submit(Connection *c, const uint8_t *record, uint32_t room, NativeAdren
         commands[i] = {MsmSubmitCmdBuf, index, uint32_t(b.iova - bo->iova), uint32_t(b.bytes), 0, 0, 0};
     }
     const uint32_t size = uint32_t(sizeof(SubmitHead) + boCount * sizeof(SubmitBo) + in.buffer_count * sizeof(SubmitCommand));
-    const uint32_t ring = c->queue.priority + 1;
     const SubmitHead head = {{CcmdGemSubmit, size, ++c->seqno, 0}, 0, c->queue.id, boCount, in.buffer_count, ++c->submitFence};
-    const droidvm_virtgpu_execbuffer exec = {DROIDVM_VIRTGPU_EXEC_FENCE, ring, size, 0};
+    const droidvm_virtgpu_execbuffer exec = {DROIDVM_VIRTGPU_EXEC_FENCE, c->ring, size, 0};
     memcpy(ccmd, &head, sizeof head);
     memcpy(c->exec, &exec, sizeof exec);
     droidvm_virtgpu_execbuffer_reply reply = {};
     const IOReturn status = virtgpu(c, DROIDVM_VIRTGPU_EXECBUFFER, c->exec, sizeof exec + size, &reply, sizeof reply);
     if (status) return status;
-    c->ringLast[ring] = reply.fence;
-    out.fence = c->lastFence = reply.fence + c->fenceOffset;
+    c->ringLast[c->ring] = reply.fence;
+    out.fence = reply.fence + c->fenceOffset;
+    IOLockLock(c->fenceLock);
+    c->lastFence = out.fence;
+    IOLockUnlock(c->fenceLock);
     count(5);
     return kIOReturnSuccess;
 }
-// Sleeps without the connection's lock, at most 100 ms at a time so that a close need not wait for the whole of it.
+// The use of the context without the connection's lock (Connection::waiters): between them it is not closed.
+bool enter(Connection *c) {
+    IOLockLock(c->fenceLock);
+    const bool open = !c->closed;
+    if (open) ++c->waiters;
+    IOLockUnlock(c->fenceLock);
+    return open;
+}
+void leaveLocked(Connection *c) { if (!--c->waiters && c->closed) IOLockWakeup(c->fenceLock, &c->waiters, false); }
+// msm_shmem's async_error (a submission the host refused) and global_faults, where the host's shmem has them.
+IOReturn faults(Connection *c, uint64_t &count) {
+    if (!enter(c)) return kIOReturnNotReady;
+    const uint32_t fields = shmemWord(c, 4);
+    count = (fields > 8 ? uint64_t(shmemWord(c, 8)) : 0) + (fields > 12 ? shmemWord(c, 12) : 0);
+    IOLockLock(c->fenceLock);
+    leaveLocked(c);
+    IOLockUnlock(c->fenceLock);
+    return kIOReturnSuccess;
+}
+// Sleeps without a lock, at most 100 ms at a time so that a close need not wait for the whole of it.
 IOReturn waitFence(Connection *c, const NativeAdrenoAbiWaitFence &in) {
     uint64_t now, begin, left = in.timeout_ns;
     absolutetime_to_nanoseconds(mach_absolute_time(), &begin);
-    IOLockLock(c->lock);
+    IOLockLock(c->fenceLock);
     ++c->waiters;
     IOReturn status;
     for (;;) {
         status = c->closed ? kIOReturnNotReady : in.fence > c->lastFence ? kIOReturnBadArgument : kIOReturnSuccess;
         if (status || in.fence <= c->fenceBase) break;
         const uint64_t slice = left < 100000000 ? left : 100000000;
-        const droidvm_virtgpu_wait_fence wait = {c->queue.priority + 1, 0, in.fence - c->fenceOffset, slice};
-        IOLockUnlock(c->lock);
+        const droidvm_virtgpu_wait_fence wait = {c->ring, 0, in.fence - c->fenceOffset, slice};
+        IOLockUnlock(c->fenceLock);
         status = virtgpu(c, DROIDVM_VIRTGPU_WAIT_FENCE, &wait, sizeof wait, nullptr, 0);
         absolutetime_to_nanoseconds(mach_absolute_time(), &now);
-        IOLockLock(c->lock);
+        IOLockLock(c->fenceLock);
         left = now - begin < in.timeout_ns ? in.timeout_ns - (now - begin) : 0;
         if (status != kIOReturnTimeout || !left) break;
     }
-    if (!--c->waiters && c->closed) IOLockWakeup(c->lock, &c->waiters, false);
-    IOLockUnlock(c->lock);
+    leaveLocked(c);
+    IOLockUnlock(c->fenceLock);
     return status;
 }
 void deviceInfo(const Connection *c, NativeAdrenoAbiDeviceInfo &out) {
@@ -404,6 +435,13 @@ IOReturn call(Connection *c, uint32_t method, task_t task, const void *in, size_
         if (!status) memcpy(out, &reply, sizeof reply);
         return status;
     }
+    case NativeAdrenoMethodGetStatus: {
+        if (!fixed(0, sizeof(NativeAdrenoAbiStatus))) return kIOReturnBadArgument;
+        NativeAdrenoAbiStatus reply = {};
+        const IOReturn status = faults(c, reply.faults);
+        if (!status) memcpy(out, &reply, sizeof reply);
+        return status;
+    }
     case MethodNote: return kIOReturnSuccess;   // a line for sheng's boot log
     default: break;
     }
@@ -444,15 +482,6 @@ IOReturn call(Connection *c, uint32_t method, task_t task, const void *in, size_
             status = submit(c, static_cast<const uint8_t *>(in),
                             uint32_t((inSize - offsetof(NativeAdrenoAbiSubmit, buffers)) / sizeof(NativeAdrenoAbiSubmitBuffer)), reply);
             if (!status) memcpy(out, &reply, sizeof reply);
-        }
-        break;
-    case NativeAdrenoMethodGetStatus:
-        if (fixed(0, sizeof(NativeAdrenoAbiStatus))) {
-            // msm_shmem's async_error (a submission the host refused) and global_faults, where the host's shmem has them.
-            const uint32_t fields = shmemWord(c, 4);
-            const NativeAdrenoAbiStatus reply = {(fields > 8 ? uint64_t(shmemWord(c, 8)) : 0) + (fields > 12 ? shmemWord(c, 12) : 0), 0};
-            memcpy(out, &reply, sizeof reply);
-            status = kIOReturnSuccess;
         }
         break;
     case NativeAdrenoMethodSetMetadata:
@@ -536,11 +565,13 @@ extern "C" IOReturn droidvm_adreno_open(IOUserClient *client, void **state) {
     if (!c) return kIOReturnNoMemory;
     c->client = client;
     c->lock = IOLockAlloc();
+    c->fenceLock = IOLockAlloc();
     c->exec = static_cast<uint8_t *>(IOMallocData(ExecBytes));
-    const IOReturn status = c->lock && c->exec ? start(c) : kIOReturnNoMemory;
+    const IOReturn status = c->lock && c->fenceLock && c->exec ? start(c) : kIOReturnNoMemory;
     if (status) {
         droidvm_virtgpu_close(client);   // what start() made
         if (c->lock) IOLockFree(c->lock);
+        if (c->fenceLock) IOLockFree(c->fenceLock);
         if (c->exec) IOFreeData(c->exec, ExecBytes);
         IODelete(c, Connection, 1);
         count(7);
@@ -554,18 +585,24 @@ extern "C" IOReturn droidvm_adreno_open(IOUserClient *client, void **state) {
 extern "C" IOReturn droidvm_adreno_call(void *state, uint32_t method, task_t task, const void *in, size_t inSize, void *out, size_t outSize) {
     auto *c = static_cast<Connection *>(state);
     IOReturn status;
+    const uint64_t began = mach_absolute_time();
     if (method >= DROIDVM_VIRTGPU_METHOD) {
         // The board's own ops (the display hold, the IOSurface accesses) go to the context as they do on a 0x4149 connection; the
         // virtgpu methods would reach under this file's handles and its shmem.
-        IOLockLock(c->lock);
-        const bool closed = c->closed;
-        IOLockUnlock(c->lock);
-        if (closed) return kIOReturnNotReady;
+        if (!enter(c)) return kIOReturnNotReady;
         status = method >= DROIDVM_VIRTGPU_METHOD + DROIDVM_VIRTGPU_OPS
             ? droidvm_virtgpu_call(c->client, method - DROIDVM_VIRTGPU_METHOD, task, in, inSize, out, outSize) : kIOReturnUnsupported;
+        IOLockLock(c->fenceLock);
+        leaveLocked(c);
+        IOLockUnlock(c->fenceLock);
     } else {
         status = call(c, method, task, in, inSize, out, outSize);
     }
+    uint64_t ns;
+    absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+    volatile uint64_t *spent = droidvm_adreno_methods[method < 24 ? method : 0];
+    __atomic_add_fetch(&spent[0], 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&spent[1], ns / 1000, __ATOMIC_RELAXED);
     if (status && status != kIOReturnTimeout) {
         count(7);
         droidvm_adreno_last_refusal[0] = method; droidvm_adreno_last_refusal[1] = uint32_t(status); droidvm_adreno_last_refusal[2] = inSize;
@@ -590,8 +627,10 @@ extern "C" void droidvm_adreno_close(void *state) {
     auto *c = static_cast<Connection *>(state);
     IOLockLock(c->lock);
     if (c->closed) { IOLockUnlock(c->lock); return; }
+    IOLockLock(c->fenceLock);
     c->closed = true;
-    while (c->waiters) IOLockSleep(c->lock, &c->waiters, THREAD_UNINT);
+    while (c->waiters) IOLockSleep(c->fenceLock, &c->waiters, THREAD_UNINT);
+    IOLockUnlock(c->fenceLock);
     IOLockUnlock(c->lock);
     droidvm_virtgpu_close(c->client);
     c->shmem = nullptr;
@@ -607,6 +646,7 @@ extern "C" void droidvm_adreno_free(void *state) {
     auto *c = static_cast<Connection *>(state);
     droidvm_adreno_close(c);
     IOLockFree(c->lock);
+    IOLockFree(c->fenceLock);
     IOFreeData(c->exec, ExecBytes);
     IODelete(c, Connection, 1);
 }
