@@ -6,10 +6,10 @@
 // client, which serves only once NativeAdreno is published. So the board's GPU hook publishes it and registers the accelerator.
 //
 // NativeAdreno's hardware classes (NativeAdrenoVm, NativeAdrenoRing, NativeAdrenoTimer: the SMMU, the command processor ring and
-// the always-on counter on sheng) have no hardware here and are never attached: this file defines them as such, so every request
-// through NativeAdreno's own KGSL-style user client (0x4147) is refused -- its opens fail (droidvm_gpu_client_opened), and a VM,
-// ring or timer call answers not ready. They used to run over crosvm's droidvm-gpu device, a KGSL proxy that is gone (the host
-// offers only generic devices); the virtio GPU took over everything it did.
+// the always-on counter on sheng) have no hardware here and are never attached: this file defines them as such, for NativeAdreno's
+// core to link. A process's connection of NativeAdreno's own ABI (open type 0x4147) mounts no core: DroidVMNativeAdreno.cpp serves it on
+// the virtio GPU's DRM context. (The core used to run over crosvm's droidvm-gpu device, a KGSL proxy that is gone: the host offers only
+// generic devices.)
 //
 // vgpu-3d=1 droidvm-gpu-metal=1 runs it from the board's GPU hook (sheng_gpu_power_probe, called by the late display probe before
 // launchd); droidvm-gpu-clients names the processes besides the render server whose sandbox lets them open the accelerator.
@@ -173,8 +173,9 @@ IOReturn NativeAdrenoTimer::read(uint64_t *ticks) const
 }
 
 // ---- NativeAdrenoPublish's hooks (build-droidvm-gpu.py) ---------------------------------------------------------------------
-// The clients' GPU windows start at 0 (they were offsets into the droidvm-gpu device's KGSL VBO); a slot's new user would have
-// been given a fresh KGSL context, which there is none of, so its open is refused; and no client is ever lost.
+// For a connection with a core, which no process gets (above). The clients' GPU windows start at 0 (they were offsets into the
+// droidvm-gpu device's KGSL VBO); a slot's new user would have been given a fresh KGSL context, which there is none of, so its open
+// is refused; and no client is ever lost.
 extern "C" uint64_t droidvm_gpu_window_base(void) {return 0;}
 extern "C" volatile uint32_t droidvm_gpu_client = 0;
 extern "C" IOReturn droidvm_gpu_client_opened(uint32_t) {return kIOReturnNotReady;}

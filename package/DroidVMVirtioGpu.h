@@ -40,6 +40,16 @@ IOReturn cursor(uint32_t resource, int32_t x, int32_t y, uint32_t hotX, uint32_t
 // vgpu-selftest=1: one DRM context through the host's drm2kgsl at boot (DroidVMVirtioGpu3D.cpp).
 void selftest3D();
 }
+// For DroidVMNativeAdreno.cpp, NativeAdreno's own ABI over the same DRM contexts (droidvm_virtgpu_call): there a BO has its pages, which
+// the client may map, before it has the GPU address its blob is made at. droidvm_virtgpu_pages takes them -- the task's own at `user`,
+// or new ones for 0 -- and droidvm_virtgpu_blob_over makes the blob over them, whose they are once it succeeds (*pages cleared).
+struct DroidVMBlobPages { IOMemoryDescriptor *memory; bool wired, prepared; };
+struct droidvm_virtgpu_create_blob;
+struct droidvm_virtgpu_create_blob_reply;
+extern "C" IOReturn droidvm_virtgpu_pages(task_t, uint64_t user, uint64_t bytes, DroidVMBlobPages *pages);
+extern "C" void droidvm_virtgpu_pages_drop(DroidVMBlobPages *pages);
+extern "C" IOReturn droidvm_virtgpu_blob_over(void *connection, const droidvm_virtgpu_create_blob *, const void *ccmd, DroidVMBlobPages *pages,
+                                              droidvm_virtgpu_create_blob_reply *);
 extern "C" void droidvm_virtio_gpu_display_start(void);
 extern "C" bool droidvm_virtio_gpu_offer(void *, IOMemoryDescriptor *, uint64_t, uint32_t, uint32_t);
 extern "C" void droidvm_virtio_gpu_boot_dirty(void);

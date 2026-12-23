@@ -155,6 +155,7 @@ void selftest3D() {
 }
 
 // ---- user space: the virtgpu methods of the accelerator's user client (DroidVMVirtgpuABI.h) -------------------------------------
+// (and, through droidvm_virtgpu_call, NativeAdreno's own ABI: DroidVMNativeAdreno.cpp)
 // One client per connection that called a method: its DRM context, its resources by handle and its fenced submissions in flight.
 // A client's lock serializes its methods (a Metal device's threads share one connection); a fence wait sleeps without it. Its
 // fenced submissions in flight have a lock of their own, held only to look at them or change them, never across a wait: the
@@ -652,10 +653,27 @@ IOMemoryDescriptor *userPages(task_t task, uint64_t address, uint64_t bytes) {
 }
 // The size of the last guest blob whose pages or entries ran out, for peek.py.
 volatile uint64_t droidvm_virtgpu_last_blob_refused;
+// A guest blob's pages: the caller's own at `user` in `task`, wired, or new ones in the task (taskPages; guestPages where that fails).
+IOReturn blobPages(task_t task, uint64_t user, uint64_t bytes, DroidVMBlobPages &out) {
+    out = {};
+    if (user) {
+        if ((user & 4095) || (bytes & 4095)) return kIOReturnBadArgument;
+        out.memory = userPages(task, user, bytes);
+        out.wired = out.memory != nullptr;
+        return out.memory ? kIOReturnSuccess : kIOReturnVMError;
+    }
+    out.memory = droidvm_virtgpu_in_task ? taskPages(task, bytes) : nullptr;
+    out.prepared = out.memory != nullptr;
+    if (!out.memory && droidvm_virtgpu_in_task && task && task != kernel_task) droidvm_virtgpu_task_pages[2] = droidvm_virtgpu_task_pages[2] + 1;
+    if (!out.memory) out.memory = guestPages(bytes);
+    if (!out.memory) droidvm_virtgpu_last_blob_refused = bytes;
+    return out.memory ? kIOReturnSuccess : kIOReturnNoMemory;
+}
 // A blob: the host's (HOST3D), guest memory the kernel allocates (HOST3D_GUEST), or with `user` the caller's own pages at that
-// address in `task` (CREATE_BLOB_USER), wired while the blob lives.
+// address in `task` (CREATE_BLOB_USER), wired while the blob lives. With `given` the pages are there already (blobPages): the blob
+// has them from its success on, and until then they stay the caller's.
 IOReturn createBlob(Client *c, const droidvm_virtgpu_create_blob &in, const uint8_t *ccmd, droidvm_virtgpu_create_blob_reply &out,
-                    task_t task = nullptr, uint64_t user = 0) {
+                    task_t task = nullptr, uint64_t user = 0, DroidVMBlobPages *given = nullptr) {
     if (!c->context) return kIOReturnNotReady;
     const bool guest = in.blob_mem == DROIDVM_VIRTGPU_BLOB_MEM_HOST3D_GUEST;
     if ((!guest && in.blob_mem != DROIDVM_VIRTGPU_BLOB_MEM_HOST3D) || !in.size || in.size > (uint64_t(1) << 32) || (in.cmd_size & 3))
@@ -678,23 +696,15 @@ IOReturn createBlob(Client *c, const droidvm_virtgpu_create_blob &in, const uint
     if (guest) {
         // Guest memory the host imports (a pseudo-unprotected VM shares all of its RAM).
         const uint64_t bytes = (in.size + 4095) & ~uint64_t(4095);
-        if (user) {
-            if ((user & 4095) || bytes != in.size) return kIOReturnBadArgument;
-            r.pages = userPages(task, user, bytes);
-            if (!r.pages) return kIOReturnVMError;
-            r.wired = true;
-        } else {
-            r.pages = droidvm_virtgpu_in_task ? taskPages(task, bytes) : nullptr;
-            r.prepared = r.pages != nullptr;
-            if (!r.pages && droidvm_virtgpu_in_task && task && task != kernel_task)
-                droidvm_virtgpu_task_pages[2] = droidvm_virtgpu_task_pages[2] + 1;
-            if (!r.pages) r.pages = guestPages(bytes);
-            if (!r.pages) { droidvm_virtgpu_last_blob_refused = bytes; return kIOReturnNoMemory; }
-        }
+        if ((user || given) && bytes != in.size) return kIOReturnBadArgument;
+        DroidVMBlobPages pages = given ? *given : DroidVMBlobPages();
+        if (!given) status = blobPages(task, user, bytes, pages);
+        if (status) return status;
+        r.pages = pages.memory; r.wired = pages.wired; r.prepared = pages.prepared;
         // At most one entry a page (the pages are page aligned), and MaxBlobEntries in all.
         entryCapacity = uint32_t(bytes / 4096 + 1 < MaxBlobEntries ? bytes / 4096 + 1 : MaxBlobEntries);
         entries = IONewData(Entry, entryCapacity);
-        if (!entries) { dropPages(r); return kIOReturnNoMemory; }
+        if (!entries) { if (!given) dropPages(r); return kIOReturnNoMemory; }
         for (uint64_t offset = 0; offset < bytes;) {
             IOByteCount length = 0;
             const addr64_t physical = r.pages->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
@@ -715,7 +725,8 @@ IOReturn createBlob(Client *c, const droidvm_virtgpu_create_blob &in, const uint
                           : command(&blob, sizeof blob, entries, entryCount * uint32_t(sizeof(Entry)), &reply, sizeof reply);
     }
     if (entries) IODeleteData(entries, Entry, entryCapacity);
-    if (status) { dropPages(r); return status; }
+    if (status) { if (!given) dropPages(r); return status; }
+    if (given) *given = {};
     c->resources[c->resourceCount++] = r;
     countPages(c, r, 1);
     out.handle = r.handle; out.resource_id = r.id; count(2);
@@ -1157,6 +1168,27 @@ extern "C" IOReturn droidvm_virtgpu_call(void *connection, uint32_t op, task_t t
         droidvm_virtgpu_last_refusal[2] = inSize; droidvm_virtgpu_last_refusal[3] = outSize;
         droidvm_virtgpu_refusals_by_op[op] = droidvm_virtgpu_refusals_by_op[op] + 1;
     }
+    return status;
+}
+// For DroidVMNativeAdreno.cpp (DroidVMVirtioGpu.h): a guest blob's pages before the blob, and the blob over them.
+extern "C" IOReturn droidvm_virtgpu_pages(task_t task, uint64_t user, uint64_t bytes, DroidVMBlobPages *pages) {
+    return DroidVMVirtioGpu::blobPages(task, user, bytes, *pages);
+}
+extern "C" void droidvm_virtgpu_pages_drop(DroidVMBlobPages *pages) {
+    if (pages->memory && (pages->wired || pages->prepared)) pages->memory->complete();
+    if (pages->memory) pages->memory->release();
+    *pages = {};
+}
+extern "C" IOReturn droidvm_virtgpu_blob_over(void *connection, const droidvm_virtgpu_create_blob *blob, const void *ccmd, DroidVMBlobPages *pages,
+                                              droidvm_virtgpu_create_blob_reply *reply) {
+    using namespace DroidVMVirtioGpu;
+    if (!ready()) return kIOReturnNotReady;
+    Client *c = client(connection, false);
+    if (!c) return kIOReturnNotReady;
+    IOLockLock(c->lock);
+    const IOReturn status = createBlob(c, *blob, static_cast<const uint8_t *>(ccmd), *reply, nullptr, 0, pages);
+    IOLockUnlock(c->lock);
+    if (status) count(7);
     return status;
 }
 // For the display (DroidVMVirtioGpuDisplay.cpp). A swap shows an IOSurface the GPU draws, and the host reads it for the screen

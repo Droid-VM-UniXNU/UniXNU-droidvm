@@ -5,7 +5,8 @@ NativeAdreno it keeps.
 NativeAdreno's user client, IOKit surface, execbuf and memory (NativeAdrenoUserClient, NativeAdrenoPublish, NativeAdrenoSubmit,
 NativeAdrenoMemory, NativeAdrenoCpu) and the PM4 encoder they call are compiled unchanged, except for a few lines of
 NativeAdrenoPublish.cpp, compiled from a staged copy (its client windows, 32 slots and the per-slot hooks below, made for the
-KGSL proxy crosvm's droidvm-gpu device used to be; with that device gone the hooks refuse NativeAdreno's own KGSL-style opens).
+KGSL proxy crosvm's droidvm-gpu device used to be). With that device gone no process's connection mounts NativeAdreno's core: its own
+ABI (open type 0x4147) is DroidVMNativeAdreno.cpp's, on the virtio GPU's DRM context.
 The hardware classes (NativeAdrenoVm, NativeAdrenoRing, NativeAdrenoTimer) come from DroidVMGpu.cpp, never attached, instead of
 their own sources. The staged AGXAccelerator (build-adreno740-accelerator.py) rides along for droidvm-gpu-metal=1: Metal's
 user client is the accelerator's, which DroidVMVirtioGpu3D.cpp serves.
@@ -286,7 +287,7 @@ includes = ['-I', str(ADRENO), '-I', str(ROOT / 'kits/ArmSmmu4K'), '-I', str(ROO
 warnings = ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-incompatible-sysroot', '-Wno-c99-designator',
             '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier']
 sources = [ADRENO / 'NativeAdrenoSubmit.cpp', staged_memory, ADRENO / 'NativeAdrenoCpu.cpp']
-sources += [ADRENO / 'NativeAdrenoUserClient.cpp', staged, ROOT / 'kits/droidvm/DroidVMGpu.cpp']
+sources += [ADRENO / 'NativeAdrenoUserClient.cpp', staged, ROOT / 'kits/droidvm/DroidVMNativeAdreno.cpp', ROOT / 'kits/droidvm/DroidVMGpu.cpp']
 objects = []
 for source in sources:
     obj = OUT / (source.stem + '.o')
@@ -311,7 +312,7 @@ else:
         objects.append(accelerator / 'original-addresses.o')
 
 defined = subprocess.run(['xcrun', 'nm', '-g', '-U', *objects], capture_output=True, text=True, check=True).stdout
-required = ['_native_adreno_publish', '_sheng_gpu_power_probe', '_droidvm_gpu_window_base', '_AdrenoPM4Type7',
+required = ['_native_adreno_publish', '_sheng_gpu_power_probe', '_droidvm_adreno_open', '_droidvm_gpu_window_base', '_AdrenoPM4Type7',
             '_native_adreno_accelerator_allocate', *([] if MACOS else ['__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp']),
             '__ZN14NativeAdrenoVm3mapEP18NativeAdrenoMemoryjyjjjPy', '__ZN16NativeAdrenoRing12submitFramedEPKjmPj']
 missing = [name for name in required if not any(line.endswith(' ' + name) for line in defined.splitlines())]
@@ -327,8 +328,8 @@ if GPU_KEXT:
                     accelerator / 'NativeAdrenoAccelerator.o' if p.name == 'NativeAdrenoAccelerator.late.o' else p for p in objects]
     (OUT / 'kext-objects.json').write_text(json.dumps([str(p.relative_to(ROOT)) for p in kext_objects], indent=2) + '\n')
 (OUT / 'sources.json').write_text(json.dumps([str(p.relative_to(ROOT)) for p in
-                                              sources[:-3] + [ADRENO / 'NativeAdrenoUserClient.cpp',
-                                                              ADRENO / 'NativeAdrenoPublish.cpp', sources[-1],
+                                              sources[:-4] + [ADRENO / 'NativeAdrenoUserClient.cpp',
+                                                              ADRENO / 'NativeAdrenoPublish.cpp', *sources[-2:],
                                                               ROOT / 'kits/AdrenoPM4/AdrenoPM4.c',
                                                               ROOT / 'kits/droidvm/macos/DroidVMAccelerator.cpp' if MACOS else
                                                               ADRENO / 'NativeAdrenoAccelerator.cpp']], indent=2) + '\n')

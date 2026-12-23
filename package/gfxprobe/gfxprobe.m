@@ -225,6 +225,10 @@
 //   gfxprobe virtgpu                    one DRM context through the accelerator's virtgpu methods (DroidVMVirtgpuABI.h), as mesa's
 //                                       vdrm drives them: capset, context, the msm shmem, GET_PARAM ccmds, a guest-alloc BO (GEM_NEW
 //                                       and a HOST3D_GUEST blob) written through its mapping, a fenced NOP waited for, then closed
+//   gfxprobe adreno [SECONDS]           NativeAdreno's own ABI (open type 0x4147, DroidVMNativeAdreno.cpp) as upstream's NativeMetal
+//                                       drives it: a BO's CPU view before its GPU address, the GPU copying what was written there, an
+//                                       import of this process's pages, more buffers than one msm submission, queue priorities, BOs
+//                                       freed in flight and while mapped, what it must refuse; then four threads for SECONDS (3)
 //
 // FORMAT is an MTLPixelFormat number (80 BGRA8Unorm, 81 _sRGB, 115 RGBA16Float, 552-555 the XR formats; RenderBox sets bit 31
 // for a variant of its own), FLAGS RenderBox's create flags (hex). Each line prints the surface's IOSurface pixel format, plane
@@ -2805,6 +2809,304 @@ static int virtgpuProbe(void) {
     return ccmdGpuId == gpuId && matched == 16384 && !kr ? 0 : 1;
 }
 
+// ---- NativeAdreno's ABI on the virtio GPU ----------------------------------------------------------------------------------
+typedef struct NativeAdrenoAbiSubmitBuffer NativeAdrenoAbiSubmitBuffer;   // the header names it as C++ does
+#include "NativeAdrenoABI.h"
+enum : kern_return_t {   // IOReturn.h, which iOS's SDK lacks
+    kIOReturnBadArgument = (kern_return_t)0xe00002c2, kIOReturnUnsupported = (kern_return_t)0xe00002c7, kIOReturnBusy = (kern_return_t)0xe00002d5,
+    kIOReturnNotPermitted = (kern_return_t)0xe00002e2, kIOReturnUnderrun = (kern_return_t)0xe00002e7, kIOReturnNotFound = (kern_return_t)0xe00002f0,
+};
+extern kern_return_t IOConnectMapMemory64(mach_port_t, uint32_t, task_port_t, mach_vm_address_t *, mach_vm_size_t *, uint32_t);
+extern kern_return_t IOConnectUnmapMemory64(mach_port_t, uint32_t, task_port_t, mach_vm_address_t);
+typedef struct { mach_port_t connection; uint32_t selector; } AdrenoLink;
+typedef struct { uint64_t handle, iova, bytes; uint32_t token; volatile uint32_t *words; } AdrenoBo;
+static _Atomic uint64_t adrenoVa;
+static unsigned adrenoFailures;
+
+static kern_return_t adCall(const AdrenoLink *l, uint32_t method, const void *in, size_t inSize, void *out, size_t outSize) {
+    uint8_t buffer[4096];
+    const uint32_t header[2] = {0x4e544e4c /* 'NTNL' */, method};
+    if (inSize > sizeof buffer - 8) return kIOReturnBadArgument;
+    memcpy(buffer, header, 8);
+    if (inSize) memcpy(buffer + 8, in, inSize);
+    size_t bytes = outSize;
+    return IOConnectCallStructMethod(l->connection, l->selector, buffer, inSize + 8, outSize ? out : NULL, outSize ? &bytes : NULL);
+}
+static kern_return_t adOpen(AdrenoLink *l) {
+    mach_port_t service = IOServiceGetMatchingService(0, IOServiceMatching("IOAcceleratorES"));
+    if (!service) return kIOReturnNotFound;
+    kern_return_t kr = IOServiceOpen(service, mach_task_self(), 0x4147, &l->connection);
+    IOObjectRelease(service);
+    if (kr) return kr;
+    const uint32_t probe[2] = {0x4e544e4c, 0xffffffff};
+    for (l->selector = 0; l->selector < 256; l->selector++)
+        if (IOConnectCallStructMethod(l->connection, l->selector, probe, sizeof probe, NULL, NULL) == KERN_SUCCESS) return KERN_SUCCESS;
+    IOServiceClose(l->connection);
+    return kIOReturnNotPermitted;
+}
+static void adCheck(const char *what, bool ok, uint64_t detail) {
+    if (!ok) adrenoFailures++;
+    printf("%-58s %s (%#llx)\n", what, ok ? "ok" : "FAILED", detail);
+}
+static uint64_t adVa(uint64_t bytes) { return atomic_fetch_add(&adrenoVa, (bytes + 0xffff) & ~(uint64_t)0xffff); }
+static kern_return_t adGpuMap(const AdrenoLink *l, AdrenoBo *bo) {
+    struct NativeAdrenoAbiBoMap map = {bo->handle, adVa(bo->bytes), 3, 1, 3, 0};
+    struct NativeAdrenoAbiBoMapReply reply = {0};
+    kern_return_t kr = adCall(l, NativeAdrenoMethodBoMap, &map, sizeof map, &reply, sizeof reply);
+    bo->iova = reply.iova;
+    return kr;
+}
+static kern_return_t adCpuMap(const AdrenoLink *l, AdrenoBo *bo) {
+    struct NativeAdrenoAbiBoCpuMap map = {bo->handle};
+    struct NativeAdrenoAbiBoCpuMapReply reply = {0};
+    kern_return_t kr = adCall(l, NativeAdrenoMethodBoCpuMap, &map, sizeof map, &reply, sizeof reply);
+    mach_vm_address_t address = 0;
+    mach_vm_size_t size = 0;
+    if (!kr) kr = IOConnectMapMemory64(l->connection, reply.token, mach_task_self(), &address, &size, 1 /* kIOMapAnywhere */);
+    if (!kr && size < bo->bytes) kr = kIOReturnUnderrun;
+    bo->token = reply.token;
+    bo->words = (volatile uint32_t *)address;
+    return kr;
+}
+// NativeMetal's order: the pages, the CPU's view of them, then the GPU's address.
+static kern_return_t adAlloc(const AdrenoLink *l, uint64_t bytes, AdrenoBo *bo) {
+    struct NativeAdrenoAbiBoAlloc alloc = {bytes, 12, 0};
+    struct NativeAdrenoAbiBoAllocReply reply = {0};
+    *bo = (AdrenoBo){.bytes = bytes};
+    kern_return_t kr = adCall(l, NativeAdrenoMethodBoAlloc, &alloc, sizeof alloc, &reply, sizeof reply);
+    bo->handle = reply.handle;
+    if (!kr) kr = adCpuMap(l, bo);
+    return kr;
+}
+static kern_return_t adUnmap(const AdrenoLink *l, AdrenoBo *bo) {
+    kern_return_t kr = IOConnectUnmapMemory64(l->connection, bo->token, mach_task_self(), (mach_vm_address_t)bo->words);
+    struct NativeAdrenoAbiBoCpuUnmap unmap = {bo->handle, bo->token, 0};
+    kern_return_t dropped = adCall(l, NativeAdrenoMethodBoCpuUnmap, &unmap, sizeof unmap, NULL, 0);
+    bo->words = NULL;
+    return kr ? kr : dropped;
+}
+static kern_return_t adFree(const AdrenoLink *l, AdrenoBo *bo) {
+    kern_return_t kr = bo->words ? adUnmap(l, bo) : KERN_SUCCESS;
+    struct NativeAdrenoAbiBoFree request = {bo->handle};
+    kern_return_t freed = adCall(l, NativeAdrenoMethodBoFree, &request, sizeof request, NULL, 0);
+    return kr ? kr : freed;
+}
+static kern_return_t adWait(const AdrenoLink *l, uint64_t fence, uint64_t ns) {
+    struct NativeAdrenoAbiWaitFence wait = {fence, ns};
+    return adCall(l, NativeAdrenoMethodWaitFence, &wait, sizeof wait, NULL, 0);
+}
+static uint32_t adPacket7(uint32_t op, uint32_t count) {
+    return 0x70000000 | count | (uint32_t)(!(__builtin_popcount(count) & 1)) << 15 | op << 16 | (uint32_t)(!(__builtin_popcount(op) & 1)) << 23;
+}
+static unsigned adMemWrite(volatile uint32_t *at, uint64_t address, uint32_t value) {   // CP_MEM_WRITE
+    at[0] = adPacket7(0x3d, 3); at[1] = (uint32_t)address; at[2] = (uint32_t)(address >> 32); at[3] = value;
+    return 4;
+}
+static unsigned adMemCopy(volatile uint32_t *at, uint64_t to, uint64_t from) {          // CP_MEM_TO_MEM, one dword
+    at[0] = adPacket7(0x73, 5); at[1] = 0; at[2] = (uint32_t)to; at[3] = (uint32_t)(to >> 32); at[4] = (uint32_t)from; at[5] = (uint32_t)(from >> 32);
+    return 6;
+}
+static kern_return_t adSubmit(const AdrenoLink *l, const AdrenoBo *ib, unsigned firstDword, unsigned dwords, uint64_t *fence) {
+    struct NativeAdrenoAbiSubmit submit = {.buffer_count = 1};
+    submit.buffers[0] = (struct NativeAdrenoAbiSubmitBuffer){ib->handle, ib->iova + firstDword * 4, dwords * 4};
+    struct NativeAdrenoAbiSubmitReply reply = {0};
+    kern_return_t kr = adCall(l, NativeAdrenoMethodSubmit, &submit, sizeof submit, &reply, sizeof reply);
+    *fence = reply.fence;
+    return kr;
+}
+static const uint64_t adSecond = 1000000000ull;
+
+static AdrenoLink adShared;
+static _Atomic uint64_t adRounds, adBad;
+static double adUntil;
+static void *adrenoWorker(void *argument) {
+    uint32_t seed = (uint32_t)(uintptr_t)argument * 2654435761u;
+    while (CFAbsoluteTimeGetCurrent() < adUntil) {
+        AdrenoBo ib, from, to;
+        const unsigned pages = 1 + seed % 64;
+        bool ok = !adAlloc(&adShared, 16384, &ib);
+        ok = !adAlloc(&adShared, pages * 16384, &from) && ok;
+        ok = !adAlloc(&adShared, pages * 16384, &to) && ok;
+        if (ok) {
+            const unsigned words = pages * 4096, step = words / 64;
+            for (unsigned i = 0; i < words; i++) from.words[i] = seed + i;
+            ok = !adGpuMap(&adShared, &ib) && !adGpuMap(&adShared, &from) && !adGpuMap(&adShared, &to);
+            unsigned n = 0;
+            for (unsigned i = 0; ok && i < 64; i++) n += adMemCopy(ib.words + n, to.iova + i * step * 4, from.iova + i * step * 4);
+            __asm__ volatile("dsb sy" ::: "memory");
+            uint64_t fence = 0;
+            ok = ok && !adSubmit(&adShared, &ib, 0, n, &fence) && !adWait(&adShared, fence, 5 * adSecond);
+            for (unsigned i = 0; ok && i < 64; i++) ok = to.words[i * step] == seed + i * step;
+        }
+        ok = !adFree(&adShared, &ib) && ok;
+        ok = !adFree(&adShared, &from) && ok;
+        ok = !adFree(&adShared, &to) && ok;
+        atomic_fetch_add(ok ? &adRounds : &adBad, 1);
+        seed = seed * 1664525 + 1013904223;
+    }
+    return NULL;
+}
+static int adrenoProbe(unsigned seconds) {
+    AdrenoLink l;
+    kern_return_t kr = adOpen(&l);
+    adCheck("open 0x4147", !kr, (uint32_t)kr);
+    if (kr) return 1;
+    struct NativeAdrenoAbiParams params = {0};
+    kr = adCall(&l, NativeAdrenoMethodQuery, NULL, 0, &params, sizeof params);
+    printf("Query 0x%x: version %u bits %u/%u flags %#x max BO %#llx\n", kr, params.abi_version, params.input_bits, params.output_bits, params.flags, params.max_bo_bytes);
+    struct NativeAdrenoAbiDeviceInfo info = {0};
+    kern_return_t infoKr = adCall(&l, NativeAdrenoMethodGetDeviceInfo, NULL, 0, &info, sizeof info);
+    printf("GetDeviceInfo 0x%x: chip %#x gmem %#x at %#llx uche trap %#llx va %#llx+%#llx bank bit %u swizzle %u macrotile %u ubwc %u flags %#x\n",
+           infoKr, info.chip_id, info.gmem_bytes, info.gmem_base, info.uche_trap_base, info.va_start, info.va_size, info.highest_bank_bit,
+           info.ubwc_swizzle, info.macrotile_mode, info.ubwc_version, info.flags);
+    adCheck("Query and GetDeviceInfo", !kr && !infoKr && params.abi_version == NativeAdrenoAbiVersion && info.chip_id, 0);
+    atomic_store(&adrenoVa, info.va_start + 0x10000000);
+    struct NativeAdrenoAbiQueue queue = {0};
+    struct NativeAdrenoAbiQueueReply queueReply = {0};
+    kr = adCall(&l, NativeAdrenoMethodCreateQueue, &queue, sizeof queue, &queueReply, sizeof queueReply);
+    adCheck("CreateQueue", !kr && queueReply.queue, (uint32_t)kr);
+    struct NativeAdrenoAbiStatus before = {0}, after = {0};
+    adCheck("GetStatus", !adCall(&l, NativeAdrenoMethodGetStatus, NULL, 0, &before, sizeof before), before.faults);
+
+    AdrenoBo ib, from, to;
+    kr = adAlloc(&l, 65536, &ib);
+    if (!kr) kr = adAlloc(&l, 1 << 20, &from);
+    if (!kr) kr = adAlloc(&l, 1 << 20, &to);
+    adCheck("BoAlloc, BoCpuMap and the mapping, before any GPU address", !kr, (uint32_t)kr);
+    if (kr) return 1;
+    unsigned zero = 0;
+    for (unsigned i = 0; i < from.bytes / 4; i++) { zero += from.words[i] == 0; from.words[i] = i * 2654435761u; }
+    adCheck("a new BO's pages are zero", zero == from.bytes / 4, zero);
+    uint64_t fence = 0;
+    adCheck("Submit of a BO with no GPU address is refused", adSubmit(&l, &ib, 0, 4, &fence) == kIOReturnBadArgument, fence);
+    kr = adGpuMap(&l, &ib);
+    if (!kr) kr = adGpuMap(&l, &from);
+    if (!kr) kr = adGpuMap(&l, &to);
+    adCheck("BoMap after it", !kr, (uint32_t)kr);
+    adCheck("a second BoMap is refused", adGpuMap(&l, &to) == kIOReturnBusy, 0);
+    to.iova = to.iova ? to.iova : from.iova + 0x100000;
+    unsigned n = 0;
+    for (unsigned i = 0; i < 256; i++) n += adMemCopy(ib.words + n, to.iova + i * 4096, from.iova + i * 4096);
+    __asm__ volatile("dsb sy" ::: "memory");
+    kr = adSubmit(&l, &ib, 0, n, &fence);
+    kern_return_t waited = kr ? kr : adWait(&l, fence, 2 * adSecond);
+    unsigned good = 0;
+    for (unsigned i = 0; i < 256; i++) good += to.words[i * 1024] == from.words[i * 1024];
+    adCheck("the GPU copies a word of each page written before BoMap", !kr && !waited && good == 256, good);
+
+    void *own = NULL;
+    posix_memalign(&own, 16384, 65536);
+    memset(own, 0x5a, 65536);
+    struct NativeAdrenoAbiBoImport import = {(uint64_t)own, 65536};
+    struct NativeAdrenoAbiBoAllocReply imported = {0};
+    kr = adCall(&l, NativeAdrenoMethodBoImport, &import, sizeof import, &imported, sizeof imported);
+    AdrenoBo host = {.handle = imported.handle, .bytes = 65536};
+    if (!kr) kr = adGpuMap(&l, &host);
+    n = 0;
+    for (unsigned i = 0; i < 16; i++) n += adMemWrite(ib.words + n, host.iova + i * 4096, 0x600d0000 + i);
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (!kr) kr = adSubmit(&l, &ib, 0, n, &fence);
+    if (!kr) kr = adWait(&l, fence, 2 * adSecond);
+    good = 0;
+    for (unsigned i = 0; i < 16; i++) good += ((uint32_t *)own)[i * 1024] == 0x600d0000 + i && ((uint32_t *)own)[i * 1024 + 1] == 0x5a5a5a5a;
+    adCheck("BoImport: the GPU writes this process's own pages", !kr && good == 16, good);
+    struct NativeAdrenoAbiBoCpuMap view = {host.handle};
+    struct NativeAdrenoAbiBoCpuMapReply viewReply = {0};
+    adCheck("an import has no CPU view", adCall(&l, NativeAdrenoMethodBoCpuMap, &view, sizeof view, &viewReply, sizeof viewReply) == kIOReturnBadArgument, 0);
+
+    // 150 buffers and 2 import descriptors after them: upstream's scoped submission, longer than NativeAdrenoAbiSubmit.
+    struct { uint32_t count, reserved; uint64_t queue, waitFence, waitNs; struct NativeAdrenoAbiSubmitBuffer buffers[160]; } many = {
+        150, 0x80000002u, queueReply.queue, fence, adSecond, {{0, 0, 0}}};
+    for (unsigned i = 0; i < 150; i++) {
+        adMemWrite(ib.words + i * 4, to.iova + i * 4, 0x77000000 + i);
+        many.buffers[i] = (struct NativeAdrenoAbiSubmitBuffer){ib.handle, ib.iova + i * 16, 16};
+    }
+    many.buffers[150] = many.buffers[151] = (struct NativeAdrenoAbiSubmitBuffer){host.handle, host.iova, 3};
+    __asm__ volatile("dsb sy" ::: "memory");
+    struct NativeAdrenoAbiSubmitReply manyReply = {0};
+    kr = adCall(&l, NativeAdrenoMethodSubmit, &many, sizeof many, &manyReply, sizeof manyReply);
+    if (!kr) kr = adWait(&l, manyReply.fence, 2 * adSecond);
+    good = 0;
+    for (unsigned i = 0; i < 150; i++) good += to.words[i] == 0x77000000 + i;
+    adCheck("150 buffers with 2 import descriptors", !kr && good == 150, kr ? (uint32_t)kr : good);
+    adCheck("a fence never given is refused", adWait(&l, manyReply.fence + 1, 0) == kIOReturnBadArgument, 0);
+
+    // Priorities: the queue moves between them while work is in flight and idle; the fences stay one rising sequence.
+    uint64_t last = manyReply.fence;
+    unsigned rising = 0, landed = 0;
+    for (unsigned round = 0; round < 60; round++) {
+        static const uint32_t levels[] = {1, 0, 4, 5, 2, 1};
+        struct { uint32_t foreground, background; } priority = {levels[round / 4 % 6], 3};
+        kr = adCall(&l, 17 /* SetPriority */, &priority, sizeof priority, NULL, 0);
+        const unsigned at = 1024 + round * 8;
+        adMemWrite(ib.words + at, to.iova + 8192 + round * 4, 0x11000000 + round);
+        __asm__ volatile("dsb sy" ::: "memory");
+        if (kr || adSubmit(&l, &ib, at, 4, &fence)) break;
+        rising += fence == last + 1;
+        last = fence;
+        if (round % 4 == 3 && adWait(&l, fence, 2 * adSecond)) break;
+    }
+    for (unsigned i = 0; i < 60; i++) landed += to.words[2048 + i] == 0x11000000 + i;
+    adCheck("SetPriority: 60 submissions over five priorities", rising == 60 && landed == 60, rising << 16 | landed);
+    adCheck("an earlier queue's fence is done", !adWait(&l, manyReply.fence, 0), manyReply.fence);
+
+    struct NativeAdrenoAbiMetadata name = {from.handle, 5, 0, "probe"}, named = {0};
+    kr = adCall(&l, NativeAdrenoMethodSetMetadata, &name, sizeof name, NULL, 0);
+    if (!kr) kr = adCall(&l, NativeAdrenoMethodGetMetadata, &name, sizeof name, &named, sizeof named);
+    adCheck("Set and GetMetadata", !kr && named.bytes == 5 && !memcmp(named.text, "probe", 5), named.bytes);
+    struct NativeAdrenoAbiTimestamp t0 = {0}, t1 = {0};
+    adCall(&l, NativeAdrenoMethodGetTimestamp, NULL, 0, &t0, sizeof t0);
+    usleep(100000);
+    adCall(&l, NativeAdrenoMethodGetTimestamp, NULL, 0, &t1, sizeof t1);
+    adCheck("GetTimestamp runs at 19.2 MHz", t1.ticks - t0.ticks > 1900000 && t1.ticks - t0.ticks < 2600000, t1.ticks - t0.ticks);
+
+    // Freed in flight: 256 submissions that write a BO, the BO freed (its view still mapped) before they are waited for.
+    AdrenoBo gone;
+    kr = adAlloc(&l, 1 << 20, &gone);
+    if (!kr) kr = adGpuMap(&l, &gone);
+    n = 0;
+    for (unsigned i = 0; i < 256; i++) n += adMemWrite(ib.words + n, gone.iova + i * 4096, i);
+    __asm__ volatile("dsb sy" ::: "memory");
+    for (unsigned i = 0; i < 256 && !kr; i++) kr = adSubmit(&l, &ib, 0, n, &fence);
+    struct NativeAdrenoAbiBoFree request = {gone.handle};
+    if (!kr) kr = adCall(&l, NativeAdrenoMethodBoFree, &request, sizeof request, NULL, 0);
+    if (!kr) kr = adWait(&l, fence, 5 * adSecond);
+    adCheck("a BO freed in flight and mapped", !kr, (uint32_t)kr);
+    struct droidvm_virtgpu_handle inner = {1, 0};
+    adCheck("the context's own methods are refused here", adCall(&l, DROIDVM_VIRTGPU_METHOD + DROIDVM_VIRTGPU_GEM_CLOSE, &inner, sizeof inner, NULL, 0) == kIOReturnUnsupported, 0);
+    kr = adFree(&l, &from);
+    if (!kr) kr = adFree(&l, &to);
+    if (!kr) kr = adFree(&l, &host);
+    adCheck("BoCpuUnmap and BoFree", !kr, (uint32_t)kr);
+
+    adShared = l;
+    adUntil = CFAbsoluteTimeGetCurrent() + seconds;
+    pthread_t threads[4];
+    for (uintptr_t i = 0; i < 4; i++) pthread_create(&threads[i], NULL, adrenoWorker, (void *)(i + 1));
+    for (unsigned i = 0; i < 4; i++) pthread_join(threads[i], NULL);
+    printf("four threads, %u s: %llu rounds of alloc, map, copy, check, free\n", seconds, atomic_load(&adRounds));
+    adCheck("every round right", atomic_load(&adRounds) && !atomic_load(&adBad), atomic_load(&adBad));
+
+    kr = adCall(&l, NativeAdrenoMethodGetStatus, NULL, 0, &after, sizeof after);
+    adCheck("no fault meanwhile", !kr && after.faults == before.faults, after.faults);
+    // The connection closed with work in flight and a BO mapped, then connections one after another.
+    n = 0;
+    for (unsigned i = 0; i < 64; i++) n += adMemWrite(ib.words + n, ib.iova + 32768 + i * 4, i);
+    __asm__ volatile("dsb sy" ::: "memory");
+    for (unsigned i = 0; i < 64; i++) adSubmit(&l, &ib, 0, n, &fence);
+    kr = IOServiceClose(l.connection);
+    for (unsigned i = 0; i < 40 && !kr; i++) {
+        kr = adOpen(&l);
+        if (!kr) kr = adAlloc(&l, 65536, &ib);
+        if (!kr) kr = adGpuMap(&l, &ib);
+        kern_return_t closed = IOServiceClose(l.connection);
+        if (!kr) kr = closed;
+    }
+    adCheck("close with work in flight, then 40 connections", !kr, (uint32_t)kr);
+    printf("%s: %u failed\n", adrenoFailures ? "FAILED" : "all right", adrenoFailures);
+    return adrenoFailures != 0;
+}
+
 // MTLCompiler.framework (private): the service behind Metal's newLibraryWithSource:. Request 13 compiles Metal source into a metallib
 // (AIR, no GPU code): two little-endian u64 lengths, then the source (NUL-padded to a multiple of 4 bytes) and the compiler options
 // (NUL-terminated). The reply, to a block called before the request returns, is a header whose u32s at 8 and 12 are its own size and
@@ -3955,6 +4257,8 @@ int main(int argc, char **argv) {
             return ciProbe(argc >= 3 ? (unsigned)strtoul(argv[2], NULL, 0) : 64, argc >= 4 ? argv[3] : NULL);
         if (argc >= 2 && !strcmp(argv[1], "virtgpu"))
             return virtgpuProbe();
+        if (argc >= 2 && !strcmp(argv[1], "adreno"))
+            return adrenoProbe(argc >= 3 ? (unsigned)strtoul(argv[2], NULL, 0) : 3);
         if (argc >= 4 && !strcmp(argv[1], "filecheck"))
             return fileCheck(argv[2], strtoul(argv[3], NULL, 0));
         if (argc >= 4 && !strcmp(argv[1], "atomcheck"))
