@@ -2849,8 +2849,8 @@ static void adCheck(const char *what, bool ok, uint64_t detail) {
     printf("%-58s %s (%#llx)\n", what, ok ? "ok" : "FAILED", detail);
 }
 static uint64_t adVa(uint64_t bytes) { return atomic_fetch_add(&adrenoVa, (bytes + 0xffff) & ~(uint64_t)0xffff); }
-static kern_return_t adGpuMap(const AdrenoLink *l, AdrenoBo *bo) {
-    struct NativeAdrenoAbiBoMap map = {bo->handle, adVa(bo->bytes), 3, 1, 3, 0};
+static kern_return_t adGpuMapAt(const AdrenoLink *l, AdrenoBo *bo, uint64_t iova) {
+    struct NativeAdrenoAbiBoMap map = {bo->handle, iova, 3, 1, 3, 0};
     struct NativeAdrenoAbiBoMapReply reply = {0};
     kern_return_t kr = adCall(l, NativeAdrenoMethodBoMap, &map, sizeof map, &reply, sizeof reply);
     bo->iova = reply.iova;
@@ -2868,6 +2868,7 @@ static kern_return_t adCpuMap(const AdrenoLink *l, AdrenoBo *bo) {
     bo->words = (volatile uint32_t *)address;
     return kr;
 }
+static kern_return_t adGpuMap(const AdrenoLink *l, AdrenoBo *bo) { return adGpuMapAt(l, bo, adVa(bo->bytes)); }
 // NativeMetal's order: the pages, the CPU's view of them, then the GPU's address.
 static kern_return_t adAlloc(const AdrenoLink *l, uint64_t bytes, AdrenoBo *bo) {
     struct NativeAdrenoAbiBoAlloc alloc = {bytes, 12, 0};
@@ -2919,8 +2920,10 @@ static const uint64_t adSecond = 1000000000ull;
 static AdrenoLink adShared;
 static _Atomic uint64_t adRounds, adBad;
 static double adUntil;
+// Each thread gives its BOs the same three addresses every round, freed a moment before while the others' work is in flight.
 static void *adrenoWorker(void *argument) {
     uint32_t seed = (uint32_t)(uintptr_t)argument * 2654435761u;
+    const uint64_t window = adVa(4 << 20);
     while (CFAbsoluteTimeGetCurrent() < adUntil) {
         AdrenoBo ib, from, to;
         const unsigned pages = 1 + seed % 64;
@@ -2930,7 +2933,8 @@ static void *adrenoWorker(void *argument) {
         if (ok) {
             const unsigned words = pages * 4096, step = words / 64;
             for (unsigned i = 0; i < words; i++) from.words[i] = seed + i;
-            ok = !adGpuMap(&adShared, &ib) && !adGpuMap(&adShared, &from) && !adGpuMap(&adShared, &to);
+            ok = !adGpuMapAt(&adShared, &ib, window) && !adGpuMapAt(&adShared, &from, window + (1 << 20)) &&
+                 !adGpuMapAt(&adShared, &to, window + (2 << 20));
             unsigned n = 0;
             for (unsigned i = 0; ok && i < 64; i++) n += adMemCopy(ib.words + n, to.iova + i * step * 4, from.iova + i * step * 4);
             __asm__ volatile("dsb sy" ::: "memory");
