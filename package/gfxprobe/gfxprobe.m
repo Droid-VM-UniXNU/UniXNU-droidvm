@@ -200,6 +200,10 @@
 //                                       writes none of them; the report is made with write(2) and no stdio). Each changed word is
 //                                       printed with its image, segment, offset and old and new value
 //
+//   gfxprobe cvstress PAIRS SECONDS [WORK [plain]]  lost wake-ups of pthread mutexes and condition variables: PAIRS pairs of
+//                                threads hand work over as metal2vulkan's encoder and lowering thread do (cvstress.inc)
+//   gfxprobe drainrace SECONDS [DRAWS [READERS]]  an encoder's thread left waiting for good by another thread that reads
+//                                MTLDevice.currentAllocatedSize (drainrace.inc); ends with 1 at a hang
 //   gfxprobe cowcheck PROCS LIFE_MS SECONDS  another process's copy of a shared-cache data page in this one: PROCS processes at
 //                                       a time (gfxprobe cowchild), each LIFE_MS old when it exits and replaced by a new one, watch
 //                                       their own __stack_chk_guard (libsystem_c __DATA_DIRTY; the kernel gives every process its
@@ -1012,6 +1016,9 @@ static int dataCheck(unsigned long seconds, unsigned long periodMs) {
     }
     return changed ? 2 : 0;
 }
+
+#include "cvstress.inc"
+#include "drainrace.inc"
 
 // cowcheck: one child; 0 clean, 1 when its guard or environ pointer changed.
 extern uintptr_t __stack_chk_guard;
@@ -4269,6 +4276,11 @@ int main(int argc, char **argv) {
             return fileCheck(argv[2], strtoul(argv[3], NULL, 0));
         if (argc >= 4 && !strcmp(argv[1], "atomcheck"))
             return atomicCheck((unsigned)strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
+        if (argc >= 4 && !strcmp(argv[1], "cvstress"))
+            return cvStress((unsigned)atoi(argv[2]), (unsigned)atoi(argv[3]), argc >= 5 ? (unsigned)atoi(argv[4]) : 255,
+                            argc >= 6 && !strcmp(argv[5], "plain"));
+        if (argc >= 3 && !strcmp(argv[1], "drainrace"))
+            return drainRace((unsigned)atoi(argv[2]), argc >= 4 ? (unsigned)atoi(argv[3]) : 4000, argc >= 5 ? (unsigned)atoi(argv[4]) : 1);
         if (argc >= 5 && !strcmp(argv[1], "cowcheck"))
             return cowCheck((unsigned)strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0), strtoul(argv[4], NULL, 0));
         if (argc >= 4 && !strcmp(argv[1], "cowchild"))
