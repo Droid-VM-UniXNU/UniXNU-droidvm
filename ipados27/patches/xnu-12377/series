@@ -18,6 +18,8 @@ droidvm-free-target-bytes.patch
 droidvm-dyld-16k-peek-first.patch
 droidvm-native-pac-user-jop.patch
 droidvm-timebase-24mhz.patch
+droidvm-timebase-from-zero.patch
+droidvm-io-throttle-overflow.patch
 droidvm-native-pac-user-ib.patch
 droidvm-osmetaclass-adopt-superclass.patch
 droidvm-serial-uarts.patch

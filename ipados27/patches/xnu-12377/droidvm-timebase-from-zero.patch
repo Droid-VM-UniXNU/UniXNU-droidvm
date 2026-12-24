@@ -1,0 +1,31 @@
+mach_absolute_time starts at 0 at boot: Gunyah passes the host's counter through (no CNTVOFF), so the timebase stood at the
+phone's uptime. A Mac's and an iPad's start near 0, and the systems count on it:
+- macOS: HID idle time is now minus the last event (none yet: 0), and a timebase hours past 0 put every display to sleep as
+  soon as WindowServer came up.
+- iPadOS: a phone up between 24.9 and 49.7 days froze the guest a minute or two after boot, some boots only. XNU's I/O
+  throttle arms its wake-up timer with (int)(period start - now) in milliseconds; the first lowest-tier thread throttled on a
+  disk that tier has not read from yet has period start 0, and -uptime past 2^31 ms comes out positive: a timer days away,
+  every throttled thread asleep until then, logd among them, and everything that logs behind logd.
+The boot CPU sets rtclock_base_abstime the way wake does, the secondaries take it (cpu_timebase_init(FALSE)).
+From macOS-DroidVM patches/xnu-12377/0018 (its cpu.c hunk; lateautumn233), there for macOS only.
+
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index ee39d9a..236c656 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -1056,6 +1056,15 @@ cpu_timebase_init(boolean_t from_boot)
+ 		 */
+ 		rtclock_base_abstime = wake_abstime - ml_get_hwclock();
+ 	} else if (from_boot) {
++		/*
++		 * The hypervisor passes the host's counter through (no CNTVOFF), so the timebase stood at the host's uptime
++		 * at boot. Start mach_absolute_time() at 0, as a Mac's or an iPad's does, the way wake does above: HID idle time is
++		 * now minus the last event (none yet: 0), and the I/O throttle's timer overflows past 24.9 days. The secondary
++		 * CPUs take this base (cpu_timebase_init(FALSE)).
++		 */
++		if (cdp == &BootCpuData) {
++			rtclock_base_abstime = 0 - ml_get_hwclock();
++		}
+ #if DEBUG || DEVELOPMENT
+ 		if (PE_parse_boot_argn("timebase_offset", &timebase_offset, sizeof(timebase_offset))) {
+ 			rtclock_base_abstime += timebase_offset;
