@@ -804,7 +804,14 @@ IOReturn waitFence(Client *c, const droidvm_virtgpu_wait_fence &in) {
             return kIOReturnSuccess;
         }
         const uint64_t waited = nowUsLocal() - begin;
-        if (waited >= timeoutUs) { if (timeoutUs) count(6); return kIOReturnTimeout; }
+        if (waited >= timeoutUs) {
+            if (timeoutUs) {
+                count(6);
+                IOLog("virtgpu: %s (pid %d) waited %llu ms for fence %llu of ring %u, which is at %llu of %llu\n", c->name, c->pid,
+                      waited / 1000, (unsigned long long)in.fence, in.ring_idx, c->completed[in.ring_idx], c->nextFence[in.ring_idx]);
+            }
+            return kIOReturnTimeout;
+        }
         // The fence's command comes back when the host retires it: wait for the device to return something, with every other
         // waiter (the transport keeps one watch on the used ring and sleeps on the interrupt past a short spin). The latency
         // between the host retiring the fence and Metal's completion is that watch's: IOSleep(1) here held each frame's
