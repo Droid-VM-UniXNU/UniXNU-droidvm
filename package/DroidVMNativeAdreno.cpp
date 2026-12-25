@@ -340,7 +340,7 @@ IOReturn waitFence(Connection *c, const NativeAdrenoAbiWaitFence &in) {
         status = c->closed ? kIOReturnNotReady : in.fence > c->lastFence ? kIOReturnBadArgument : kIOReturnSuccess;
         if (status || in.fence <= c->fenceBase) break;
         const uint64_t slice = left < 100000000 ? left : 100000000;
-        const droidvm_virtgpu_wait_fence wait = {c->ring, 0, in.fence - c->fenceOffset, slice};
+        const droidvm_virtgpu_wait_fence wait = {c->ring, slice < left, in.fence - c->fenceOffset, slice}; // pad: the wait goes on after it
         IOLockUnlock(c->fenceLock);
         status = virtgpu(c, DROIDVM_VIRTGPU_WAIT_FENCE, &wait, sizeof wait, nullptr, 0);
         absolutetime_to_nanoseconds(mach_absolute_time(), &now);

@@ -805,7 +805,7 @@ IOReturn waitFence(Client *c, const droidvm_virtgpu_wait_fence &in) {
         }
         const uint64_t waited = nowUsLocal() - begin;
         if (waited >= timeoutUs) {
-            if (timeoutUs) {
+            if (timeoutUs && !in.pad) { // pad: a piece of a longer wait (DroidVMNativeAdreno.cpp), which goes on
                 count(6);
                 IOLog("virtgpu: %s (pid %d) waited %llu ms for fence %llu of ring %u, which is at %llu of %llu\n", c->name, c->pid,
                       waited / 1000, (unsigned long long)in.fence, in.ring_idx, c->completed[in.ring_idx], c->nextFence[in.ring_idx]);
