@@ -55,6 +55,7 @@ Metal Check is a fixed, deterministic correctness probe for selected public Meta
 | 47 | Indirect command buffers as WebKit's render bundles use them: draws the CPU encodes, a vertex function that takes one back in the pass that runs them, the next command buffer running them again, commands from a kernel, and the blit encoder's copy and reset |
 | 48 | Texture copies that must be exact: RGB9E5Float, RGBA8Snorm and RG16Snorm cubes sent by the CPU, copied to another texture and out to a buffer; and the blit encoder's mipmaps of RGB9E5Float |
 | 49 | `IOSurfaceLock` once a long draw into the surface is scheduled and still runs: a read lock sees the whole drawing, and what a write lock's holder writes is not drawn over |
+| 50 | Tessellation, 64 draws: quad and triangle patches, patch and control point indices, the four factor steps and partition modes, the factor scale and limit, instances, indirect draws, winding, and factors that drop a patch. What each patch saw, where it was evaluated (against Apple's GPU) and that every pixel is drawn once |
 
 Cases 19 and 30 are optional: 19 may report `SKIP` when `supportsTextureSampleCount:4` is false, 30 when linear textures need rows of 64 bytes or more. Every other case is required; an unexpected `SKIP`, missing resource or pipeline, command error, or oracle mismatch is a `FAIL`.
 

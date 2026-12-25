@@ -131,6 +131,32 @@ fragment float4 mc_slow_fragment(MCVertexOut input [[stage_in]], constant uint2 
     return float4(uint4(x >> 24, x >> 16, x >> 8, x) & 255u) / 255.0;
 }
 
+// Case 50: what each patch saw and every point it was evaluated at, on a grid of 65 x 65.
+struct MCTessControlPoint { uint value [[attribute(0)]]; };
+struct MCTessPatch { uint patch [[attribute(1)]]; uint instance [[attribute(2)]]; };
+struct MCTessInput { patch_control_point<MCTessControlPoint> points; MCTessPatch patch; };
+struct MCTessOutput { float4 position [[position]]; };
+struct MCTessRecord { atomic_uint seen[6]; atomic_uint points[65 * 65 / 32 + 1]; };
+static float4 mc_tess(device MCTessRecord *records, float2 at, uint patch, uint instance, uint first, uint last, MCTessPatch attributes) {
+    device MCTessRecord &record = records[(instance % 4) * 8 + patch % 8];
+    const uint seen[6] = {patch, instance, first, last, attributes.patch, attributes.instance};
+    for (uint i = 0; i < 6; i++) atomic_store_explicit(&record.seen[i], seen[i], memory_order_relaxed);
+    const uint point = uint(round(at.y * 64)) * 65 + uint(round(at.x * 64));
+    atomic_fetch_or_explicit(&record.points[point / 32], 1u << (point % 32), memory_order_relaxed);
+    return float4(at * 2 - 1, 0, 1);
+}
+[[patch(quad, 4)]] vertex MCTessOutput mc_tess_quad(MCTessInput input [[stage_in]], float2 at [[position_in_patch]], uint patch [[patch_id]],
+                                                    uint instance [[instance_id]], device MCTessRecord *records [[buffer(5)]]) {
+    return {mc_tess(records, at, patch, instance, input.points[0].value, input.points[3].value, input.patch)};
+}
+[[patch(triangle, 3)]] vertex MCTessOutput mc_tess_triangle(MCTessInput input [[stage_in]], float3 at [[position_in_patch]], uint patch [[patch_id]],
+                                                            uint instance [[instance_id]], device MCTessRecord *records [[buffer(5)]]) {
+    return {mc_tess(records, at.xy, patch, instance, input.points[0].value, input.points[2].value, input.patch)};
+}
+fragment float4 mc_tess_fragment(MCTessOutput input [[stage_in]], bool front [[front_facing]]) {
+    return front ? float4(8.0 / 255, 0, 0, 0) : float4(0, 0, 8.0 / 255, 0);
+}
+
 fragment float4 mc_benchmark_color_fragment(constant float4 &color [[buffer(0)]]) {
     return color;
 }

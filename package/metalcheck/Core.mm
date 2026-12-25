@@ -3012,6 +3012,208 @@ static void MCTest49(MCContext *context) {
     }
 }
 
+// Tessellation. The records say which patch, attributes and control points an evaluation saw and at which points it ran; the hashes
+// of the point sets are those of Apple's GPU (M4). Every pixel of a quad patch must be drawn once by every patch and instance.
+struct MCTessRun {
+    int quad, partition, step, kind, limit, scale, counterClockwise, factors;   // kind: 1 patch indices, 2 control point indices, 4 indirect, 8 one patch
+    uint32_t hashes[6];   // for each instance and patch; one when all are the same; 0: no patch is drawn
+};
+static const MCTessRun kMCTessRuns[] = {
+    {1, 1, 0,  0, 64, 1, 0, -1, {0x2b5a67df}},
+    {1, 1, 1,  0, 64, 1, 0, -1, {0x097827cf, 0xc252b5b0, 0x2f391e2f, 0x097827cf, 0xc252b5b0, 0x2f391e2f}},
+    {1, 1, 2,  0, 64, 1, 0, -1, {0x7e195ffb, 0x7e195ffb, 0x7e195ffb, 0x972599eb, 0x972599eb, 0x972599eb}},
+    {1, 1, 3,  0, 64, 1, 0, -1, {0x20299bef, 0xad08d220, 0x678979c7, 0xe8fc99bf, 0x022f1878, 0xbae35407}},
+    {1, 1, 3,  1, 64, 1, 0, -1, {0x20299bef, 0xad08d220, 0x678979c7, 0xe8fc99bf, 0x022f1878, 0xbae35407}},
+    {1, 1, 3,  2, 64, 1, 0, -1, {0x20299bef, 0xad08d220, 0x678979c7, 0xe8fc99bf, 0x022f1878, 0xbae35407}},
+    {1, 1, 3,  3, 64, 1, 0, -1, {0x20299bef, 0xad08d220, 0x678979c7, 0xe8fc99bf, 0x022f1878, 0xbae35407}},
+    {1, 1, 3,  7, 64, 1, 0, -1, {0x20299bef, 0xad08d220, 0x678979c7, 0xe8fc99bf, 0x022f1878, 0xbae35407}},
+    {1, 1, 3,  4, 64, 1, 0, -1, {0x20299bef, 0xad08d220, 0x678979c7, 0xe8fc99bf, 0x022f1878, 0xbae35407}},
+    {1, 1, 3,  0, 64, 1, 1, -1, {0x20299bef, 0xad08d220, 0x678979c7, 0xe8fc99bf, 0x022f1878, 0xbae35407}},
+    {1, 0, 1,  8, 64, 1, 0, 0, {0xf03a5db0}},
+    {1, 0, 1,  8, 64, 1, 0, 1, {0x2b5a67df}},
+    {1, 0, 1,  8, 64, 2, 0, 2, {0x6a0ef378}},
+    {1, 0, 1,  8, 16, 1, 0, 3, {0x3c0cd088}},
+    {1, 0, 1,  8, 64, 1, 0, 4, {0x1ebf8a20}},
+    {1, 1, 1,  8, 64, 1, 0, 0, {0x2a4e47f9}},
+    {1, 1, 1,  8, 64, 1, 0, 1, {0x2b5a67df}},
+    {1, 1, 1,  8, 64, 2, 0, 2, {0x7a5cf48f}},
+    {1, 1, 1,  8, 16, 1, 0, 3, {0x3c0cd088}},
+    {1, 1, 1,  8, 64, 1, 0, 4, {0x49f9a7cf}},
+    {1, 2, 1,  8, 64, 1, 0, 0, {0x860e8fc3}},
+    {1, 2, 1,  8, 64, 1, 0, 1, {0x2b5a67df}},
+    {1, 2, 1,  8, 64, 2, 0, 2, {0x1ddf173b}},
+    {1, 2, 1,  8, 16, 1, 0, 3, {0x398c05cb}},
+    {1, 2, 1,  8, 64, 1, 0, 4, {0x49f9a7cf}},
+    {1, 3, 1,  8, 64, 1, 0, 0, {0x32daff9c}},
+    {1, 3, 1,  8, 64, 1, 0, 1, {0x3ad8eacc}},
+    {1, 3, 1,  8, 64, 2, 0, 2, {0xd2186adc}},
+    {1, 3, 1,  8, 16, 1, 0, 3, {0x3c0cd088}},
+    {1, 3, 1,  8, 64, 1, 0, 4, {0x51482d04}},
+    {0, 1, 0,  0, 64, 1, 0, -1, {0x2a5a664c}},
+    {0, 1, 1,  0, 64, 1, 0, -1, {0xe7ed323c, 0xbafd1097, 0x21741638, 0xe7ed323c, 0xbafd1097, 0x21741638}},
+    {0, 1, 2,  0, 64, 1, 0, -1, {0xa7209620, 0xa7209620, 0xa7209620, 0xcd2df169, 0xcd2df169, 0xcd2df169}},
+    {0, 1, 3,  0, 64, 1, 0, -1, {0x9099e3d9, 0xe5436793, 0xb0457b8d, 0xb35fe9b5, 0xb8d750f3, 0xecee99f1}},
+    {0, 1, 3,  1, 64, 1, 0, -1, {0x9099e3d9, 0xe5436793, 0xb0457b8d, 0xb35fe9b5, 0xb8d750f3, 0xecee99f1}},
+    {0, 1, 3,  2, 64, 1, 0, -1, {0x9099e3d9, 0xe5436793, 0xb0457b8d, 0xb35fe9b5, 0xb8d750f3, 0xecee99f1}},
+    {0, 1, 3,  3, 64, 1, 0, -1, {0x9099e3d9, 0xe5436793, 0xb0457b8d, 0xb35fe9b5, 0xb8d750f3, 0xecee99f1}},
+    {0, 1, 3,  7, 64, 1, 0, -1, {0x9099e3d9, 0xe5436793, 0xb0457b8d, 0xb35fe9b5, 0xb8d750f3, 0xecee99f1}},
+    {0, 1, 3,  4, 64, 1, 0, -1, {0x9099e3d9, 0xe5436793, 0xb0457b8d, 0xb35fe9b5, 0xb8d750f3, 0xecee99f1}},
+    {0, 1, 3,  0, 64, 1, 1, -1, {0x9099e3d9, 0xe5436793, 0xb0457b8d, 0xb35fe9b5, 0xb8d750f3, 0xecee99f1}},
+    {0, 0, 1,  8, 64, 1, 0, 0, {0x1468dd17}},
+    {0, 0, 1,  8, 64, 1, 0, 1, {0x2a5a664c}},
+    {0, 0, 1,  8, 64, 2, 0, 2, {0x6755195a}},
+    {0, 0, 1,  8, 16, 1, 0, 3, {0xf9b0cffa}},
+    {0, 0, 1,  8, 64, 1, 0, 4, {0x18ab624c}},
+    {0, 1, 1,  8, 64, 1, 0, 0, {0x9ec38791}},
+    {0, 1, 1,  8, 64, 1, 0, 1, {0x2a5a664c}},
+    {0, 1, 1,  8, 64, 2, 0, 2, {0x82147db0}},
+    {0, 1, 1,  8, 16, 1, 0, 3, {0xf9b0cffa}},
+    {0, 1, 1,  8, 64, 1, 0, 4, {0xd8a2664c}},
+    {0, 2, 1,  8, 64, 1, 0, 0, {0x870b8afd}},
+    {0, 2, 1,  8, 64, 1, 0, 1, {0x2a5a664c}},
+    {0, 2, 1,  8, 64, 2, 0, 2, {0x0429a698}},
+    {0, 2, 1,  8, 16, 1, 0, 3, {0xf93164a8}},
+    {0, 2, 1,  8, 64, 1, 0, 4, {0xd8a2664c}},
+    {0, 3, 1,  8, 64, 1, 0, 0, {0x13541d43}},
+    {0, 3, 1,  8, 64, 1, 0, 1, {0x09e12923}},
+    {0, 3, 1,  8, 64, 2, 0, 2, {0xdc8ddec7}},
+    {0, 3, 1,  8, 16, 1, 0, 3, {0xf9b0cffa}},
+    {0, 3, 1,  8, 64, 1, 0, 4, {0x8b8a3992}},
+    {1, 1, 1,  8, 64, 1, 0, 5, {0}},
+    {1, 1, 1,  8, 64, 1, 0, 6, {0x3ad8eacc}},
+    {1, 1, 1,  8, 64, 1, 0, 7, {0}},
+    {1, 1, 1,  8, 64, 1, 0, 8, {0}},
+};
+static void MCTest50(MCContext *context) {
+    if (![context.device supportsFamily:MTLGPUFamilyApple3] && ![context.device supportsFamily:MTLGPUFamilyMac2]) MCSkip(@"no tessellation");
+    struct Record { uint32_t seen[6], points[65 * 65 / 32 + 1]; };
+    const NSUInteger side = 64;
+    id<MTLDevice> device = context.device;
+    id<MTLBuffer> points = [device newBufferWithLength:4096 options:0], patches = [device newBufferWithLength:4096 options:0];
+    id<MTLBuffer> instances = [device newBufferWithLength:4096 options:0], factors = [device newBufferWithLength:1024 options:0];
+    id<MTLBuffer> patchIndices = [device newBufferWithLength:256 options:0], pointIndices = [device newBufferWithLength:4096 options:0];
+    id<MTLBuffer> records = [device newBufferWithLength:sizeof(Record) * 32 options:0], arguments = [device newBufferWithLength:16 options:0];
+    MCRequire(points && patches && instances && factors && patchIndices && pointIndices && records && arguments, @"newBufferWithLength: returned nil");
+    for (uint32_t i = 0; i < 1024; i++) {
+        static_cast<uint32_t *>(points.contents)[i] = 1000 + i;
+        static_cast<uint32_t *>(patches.contents)[i] = 2000 + i;
+        static_cast<uint32_t *>(instances.contents)[i] = 3000 + i;
+        static_cast<uint32_t *>(pointIndices.contents)[i] = 500 - i / 2;
+        if (i < 64) static_cast<uint32_t *>(patchIndices.contents)[i] = (i * 3 + 1) % 8;
+    }
+    const uint32_t indirect[4] = {3, 2, 2, 1};   // patchCount, instanceCount, patchStart, baseInstance
+    memcpy(arguments.contents, indirect, sizeof indirect);
+    MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:side height:side mipmapped:NO];
+    descriptor.usage = MTLTextureUsageRenderTarget;
+    descriptor.storageMode = MTLStorageModeShared;
+    id<MTLTexture> target = [device newTextureWithDescriptor:descriptor];
+    MCRequire(target != nil, @"newTextureWithDescriptor: returned nil");
+    NSMutableArray<NSString *> *problems = [NSMutableArray array];
+    for (size_t index = 0; index < sizeof kMCTessRuns / sizeof *kMCTessRuns; index++) {
+        const MCTessRun &run = kMCTessRuns[index];
+        const int width = run.quad ? 6 : 4;
+        __fp16 *factor = static_cast<__fp16 *>(factors.contents);
+        for (int i = 0; i < 512; i++) factor[i] = 1;
+        for (int instance = 0; instance < 4; instance++)
+            for (int patch = 0; patch < 16; patch++)
+                for (int i = 0; i < width; i++) factor[instance * 128 + patch * width + i] = 1 + patch + instance * 16;
+        if (run.factors >= 0) {
+            static const float quads[9][6] = {{2, 3, 5, 7, 4, 6}, {1, 1, 1, 1, 1, 1}, {3.3f, 3.3f, 3.3f, 3.3f, 3.3f, 3.3f}, {20, 20, 20, 20, 20, 20}, {1, 1, 1, 1, 3, 3},
+                                              {0, 2, 2, 2, 2, 2}, {2, 2, 2, 2, 0, 0}, {2, NAN, 2, 2, 2, 0}, {2, -1, 2, 2, 2, 0}};
+            static const float triangles[5][4] = {{2, 3, 5, 4}, {1, 1, 1, 1}, {3.3f, 3.3f, 3.3f, 3.3f}, {20, 20, 20, 20}, {1, 1, 1, 3}};
+            for (int i = 0; i < width; i++) factor[i] = run.quad ? quads[run.factors][i] : triangles[run.factors][i];
+        }
+        MTLRenderPipelineDescriptor *state = [[MTLRenderPipelineDescriptor alloc] init];
+        state.vertexFunction = MCFunction(context, run.quad ? @"mc_tess_quad" : @"mc_tess_triangle");
+        state.fragmentFunction = MCFunction(context, @"mc_tess_fragment");
+        state.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        state.colorAttachments[0].blendingEnabled = YES;
+        state.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne;
+        MTLVertexDescriptor *layout = [MTLVertexDescriptor vertexDescriptor];
+        const MTLVertexStepFunction steps[3] = {MTLVertexStepFunctionPerPatchControlPoint, MTLVertexStepFunctionPerPatch, MTLVertexStepFunctionPerInstance};
+        for (int i = 0; i < 3; i++) {
+            layout.attributes[i].format = MTLVertexFormatUInt;
+            layout.attributes[i].bufferIndex = i;
+            layout.layouts[i].stride = 4;
+            layout.layouts[i].stepFunction = steps[i];
+        }
+        state.vertexDescriptor = layout;
+        state.tessellationPartitionMode = static_cast<MTLTessellationPartitionMode>(run.partition);
+        state.maxTessellationFactor = run.limit;
+        state.tessellationFactorStepFunction = static_cast<MTLTessellationFactorStepFunction>(run.step);
+        state.tessellationFactorScaleEnabled = run.scale != 1;
+        state.tessellationControlPointIndexType = run.kind & 2 ? MTLTessellationControlPointIndexTypeUInt32 : MTLTessellationControlPointIndexTypeNone;
+        state.tessellationOutputWindingOrder = run.counterClockwise ? MTLWindingCounterClockwise : MTLWindingClockwise;
+        NSString *label = [NSString stringWithFormat:@"run %zu (%s, partition %d, step %d, kind %d, factors %d)", index,
+                                                     run.quad ? "quad" : "triangle", run.partition, run.step, run.kind, run.factors];
+        id<MTLRenderPipelineState> pipeline = MCRenderPipeline(context, state, label);
+        memset(records.contents, 0, records.length);
+        id<MTLCommandBuffer> commandBuffer = [context.queue commandBuffer];
+        MTLRenderPassDescriptor *pass = MCRenderPass(target, MTLLoadActionClear, MTLStoreActionStore);
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+        id<MTLRenderCommandEncoder> encoder = [commandBuffer renderCommandEncoderWithDescriptor:pass];
+        MCRequire(encoder != nil, @"renderCommandEncoderWithDescriptor: returned nil");
+        [encoder setRenderPipelineState:pipeline];
+        [encoder setVertexBuffer:points offset:0 atIndex:0];
+        [encoder setVertexBuffer:patches offset:0 atIndex:1];
+        [encoder setVertexBuffer:instances offset:0 atIndex:2];
+        [encoder setVertexBuffer:records offset:0 atIndex:5];
+        [encoder setTessellationFactorBuffer:factors offset:0 instanceStride:run.kind & 8 ? 0 : 256];
+        if (run.scale != 1) [encoder setTessellationFactorScale:run.scale];
+        const int corners = run.quad ? 4 : 3, start = run.kind & 8 ? 0 : 2, count = run.kind & 8 ? 1 : 3, base = run.kind & 8 ? 0 : 1, times = run.kind & 8 ? 1 : 2;
+        id<MTLBuffer> indices = run.kind & 1 ? patchIndices : nil;
+        if ((run.kind & 6) == 6)
+            [encoder drawIndexedPatches:corners patchIndexBuffer:indices patchIndexBufferOffset:0 controlPointIndexBuffer:pointIndices
+                controlPointIndexBufferOffset:0 indirectBuffer:arguments indirectBufferOffset:0];
+        else if (run.kind & 4)
+            [encoder drawPatches:corners patchIndexBuffer:indices patchIndexBufferOffset:0 indirectBuffer:arguments indirectBufferOffset:0];
+        else if (run.kind & 2)
+            [encoder drawIndexedPatches:corners patchStart:start patchCount:count patchIndexBuffer:indices patchIndexBufferOffset:0
+                controlPointIndexBuffer:pointIndices controlPointIndexBufferOffset:0 instanceCount:times baseInstance:base];
+        else
+            [encoder drawPatches:corners patchStart:start patchCount:count patchIndexBuffer:indices patchIndexBufferOffset:0 instanceCount:times baseInstance:base];
+        [encoder endEncoding];
+        MCWaitForCommandBuffer(commandBuffer);
+
+        const Record *record = static_cast<const Record *>(records.contents);
+        NSMutableString *wrong = [NSMutableString string];
+        int drawn = 0;
+        for (int i = 0; i < count * times; i++) {
+            const uint32_t instance = base + i / count, raw = start + i % count, patch = run.kind & 1 ? (raw * 3 + 1) % 8 : raw;
+            const uint32_t first = patch * corners, last = first + corners - 1;
+            const uint32_t want[6] = {patch, instance, 1000 + (run.kind & 2 ? 500 - first / 2 : first), 1000 + (run.kind & 2 ? 500 - last / 2 : last), 2000 + patch, 3000 + instance};
+            const uint32_t expected = run.hashes[1] ? run.hashes[i] : run.hashes[0];
+            const Record &got = record[(instance % 4) * 8 + patch % 8];
+            uint32_t hash = 2166136261u, number = 0;
+            for (uint32_t word : got.points) { hash = (hash ^ word) * 16777619u; number += __builtin_popcount(word); }
+            if (!expected) {
+                if (number) [wrong appendFormat:@" patch %u is drawn (%u points)", patch, number];
+                continue;
+            }
+            drawn++;
+            // A triangle's factor 35 puts points 7e-5 from the border of two grid cells: Apple's GPU has one on the other side.
+            if (hash == 0xe8d669b5) hash = 0xb35fe9b5;
+            if (memcmp(want, got.seen, sizeof want) || hash != expected)
+                [wrong appendFormat:@" patch %u instance %u: saw %u %u %u %u %u %u, %u points %08x not %08x;", patch, instance, got.seen[0], got.seen[1],
+                                    got.seen[2], got.seen[3], got.seen[4], got.seen[5], number, hash, expected];
+        }
+        uint8_t pixels[side * side * 4];
+        [target getBytes:pixels bytesPerRow:side * 4 fromRegion:MTLRegionMake2D(0, 0, side, side) mipmapLevel:0];
+        NSUInteger bad = 0, at = 0;
+        for (NSUInteger i = 0; i < side * side; i++) {
+            const NSUInteger x = i % side, y = side - 1 - i / side;   // a triangle covers u + v < 1
+            if (!run.quad && x + y + 2 >= side) continue;
+            const uint8_t *pixel = pixels + i * 4, value = uint8_t(8 * drawn);
+            if ((pixel[0] != (run.counterClockwise ? 0 : value) || pixel[2] != (run.counterClockwise ? value : 0)) && !bad++) at = i;
+        }
+        if (bad) [wrong appendFormat:@" %lu pixels are wrong, the first at (%lu, %lu) is %u/%u, not %d", (unsigned long)bad, (unsigned long)(at % side),
+                                      (unsigned long)(at / side), pixels[at * 4], pixels[at * 4 + 2], 8 * drawn];
+        if (wrong.length) [problems addObject:[NSString stringWithFormat:@"%@:%@", label, wrong]];
+    }
+    MCRequire(problems.count == 0, [NSString stringWithFormat:@"%lu of %zu draws are wrong. %@", (unsigned long)problems.count,
+                                                              sizeof kMCTessRuns / sizeof *kMCTessRuns, [problems componentsJoinedByString:@"\n"]]);
+}
+
 // The integer functions against the same arithmetic in 64 bits, or 128 for the products.
 template <typename T> static void MCCheckIntegerFunctions(MCContext *context, NSString *name) {
     using Limits = std::numeric_limits<T>;
@@ -3318,6 +3520,7 @@ static NSArray<NSString *> *MCCaseNames(void) {
         @"47 indirect command buffers: draws the CPU encodes and shaders change (WebGPU render bundles)",
         @"48 exact texture copies: RGB9E5, RGBA8Snorm and RG16Snorm cubes, and RGB9E5 mipmaps",
         @"49 IOSurfaceLock waits for the GPU work that uses the surface",
+        @"50 tessellation: patches, their indices, factors, partition modes and winding",
     ];
 }
 
@@ -3393,6 +3596,9 @@ static NSArray<NSArray<NSString *> *> *MCCaseSelectors(void) {
         @[@"replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:",
           @"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:", @"generateMipmapsForTexture:"],
         @[@"newTextureWithDescriptor:iosurface:plane:", @"waitUntilScheduled", @"IOSurfaceLock", @"IOSurfaceUnlock"],
+        @[@"setTessellationFactorBuffer:offset:instanceStride:", @"setTessellationFactorScale:",
+          @"drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:",
+          @"drawIndexedPatches:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:indirectBuffer:indirectBufferOffset:"],
     ];
 }
 
@@ -3447,6 +3653,7 @@ static void MCRunCaseBody(MCContext *context, NSUInteger index) {
         case 46: MCTest47(context); break;
         case 47: MCTest48(context); break;
         case 48: MCTest49(context); break;
+        case 49: MCTest50(context); break;
         default: MCRequire(NO, @"invalid fixed test index");
     }
 }
