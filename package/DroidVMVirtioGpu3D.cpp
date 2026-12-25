@@ -1191,6 +1191,22 @@ extern "C" IOReturn droidvm_virtgpu_blob_over(void *connection, const droidvm_vi
     if (status) count(7);
     return status;
 }
+uint32_t DroidVMVirtioGpu::collectFinished() {
+    if (!gClientsLock) return 0;
+    uint32_t taken = 0;
+    IOLockLock(gClientsLock);
+    for (uint32_t i = 0; i < MaxClients; ++i) {
+        Client *c = gClients[i];
+        if (!c) continue;
+        IOLockLock(c->fenceLock);
+        const uint32_t before = c->pendingCount;
+        reapFences(c);
+        taken += before - c->pendingCount;
+        IOLockUnlock(c->fenceLock);
+    }
+    IOLockUnlock(gClientsLock);
+    return taken;
+}
 // For the display (DroidVMVirtioGpuDisplay.cpp). A swap shows an IOSurface the GPU draws, and the host reads it for the screen
 // in another context, which does not wait for the guest's renderers: shown at once, a frame whose GPU work was still running
 // came out half drawn (the Today view's blurred backdrop as the plain wallpaper, the home screen without its icons). So a

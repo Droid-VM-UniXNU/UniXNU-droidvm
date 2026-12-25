@@ -25,6 +25,8 @@ volatile uint64_t droidvm_virtio_gpu_commands, droidvm_virtio_gpu_errors, droidv
 volatile uint32_t droidvm_virtio_gpu_in_flight, droidvm_virtio_gpu_in_flight_peak;
 // Commands that waited 5 s or more for a free slot, and the longest wait (us): a full queue is backpressure, not a failure.
 volatile uint64_t droidvm_virtio_gpu_slot_waits_long, droidvm_virtio_gpu_slot_wait_max_us;
+// Times a command found no free slot, and the finished submissions taken off their clients' lists then (collectFinished).
+volatile uint64_t droidvm_virtio_gpu_slot_collects[2];
 // Used-ring elements that named no command in flight even when read again (skipped, not fatal): [0] count, [1] the last one's
 // head, [2] its slot's state, [3] the used index it was read at. [4] commands a closed client left behind (abandon()).
 volatile uint64_t droidvm_virtio_gpu_stray[5];
@@ -457,8 +459,17 @@ IOReturn post(const void *data, uint32_t size, const void *extra, uint32_t extra
             droidvm_virtio_gpu_timeouts = droidvm_virtio_gpu_timeouts + 1;
             IOLockUnlock(lock); IOLog("virtio-gpu: no command returned in 60 s and no free slot\n"); return kIOReturnNoResources;
         }
+        // A finished submission keeps its slot until its client's next look at its fences, so the slots can all be taken with nothing
+        // in flight -- and that look may be what waits for this very command: a NativeMetal app's thread in here for a new buffer
+        // held the address space the thread that waits for its fences was unmapping from, and both stood still for the 60 s
+        // (GFXBench's Aztec on an Adreno 840, 240 short submissions in a row). So the finished ones of every client are taken here.
         const uint64_t seen = returned;
-        IOLockUnlock(lock); awaitReturn(seen, begin + 60000000); IOLockLock(lock);
+        IOLockUnlock(lock);
+        const uint32_t taken = collectFinished();
+        if (!taken) awaitReturn(seen, begin + 60000000);
+        IOLockLock(lock);
+        droidvm_virtio_gpu_slot_collects[0] = droidvm_virtio_gpu_slot_collects[0] + 1;
+        droidvm_virtio_gpu_slot_collects[1] = droidvm_virtio_gpu_slot_collects[1] + taken;
     }
     const uint64_t waited = nowUs() - begin;
     if (waited > droidvm_virtio_gpu_slot_wait_max_us) droidvm_virtio_gpu_slot_wait_max_us = waited;

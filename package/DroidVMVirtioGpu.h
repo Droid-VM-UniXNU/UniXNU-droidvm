@@ -33,6 +33,9 @@ IOReturn postDetached(const void *, uint32_t, const void *, uint32_t, uint32_t c
 // count read before the check.
 uint64_t returns();
 void awaitReturn(uint64_t seen, uint64_t deadlineUs);
+// Takes the finished fenced submissions off every client's list, which frees their slots; returns how many (DroidVMVirtioGpu3D.cpp).
+// Takes gClientsLock and each client's fenceLock: not with either held.
+uint32_t collectFinished();
 uint32_t resourceId();
 IOReturn unref(uint32_t);
 // The cursor plane of scanout 0: UPDATE_CURSOR with `resource` (0 hides it) when `image`, else MOVE_CURSOR; x, y on the scanout.
