@@ -51,8 +51,9 @@ static id<MTLDevice> MCDevice(void) {
     return (id<MTLDevice>)[(id<MCAcceleratorDevice>)[bundle.principalClass alloc] initWithAcceleratorPort:service];
 }
 
-// The cases that may report SKIP: 4x MSAA where the device has none, and unaligned rows where it wants rows of 64 bytes or more.
-static bool MCOptionalCase(NSUInteger index) { return index == 18 || index == 29; }
+// The cases that may report SKIP: 4x MSAA where the device has none, unaligned rows where it wants rows of 64 bytes or more, and
+// tessellation and extended-range formats where it has none.
+static bool MCOptionalCase(NSUInteger index) { return index == 18 || index == 29 || index == 49 || index == 50; }
 
 static NSString * const MCFailureName = @"MetalCheckFailure";
 static NSString * const MCSkipName = @"MetalCheckSkip";
@@ -3214,6 +3215,202 @@ static void MCTest50(MCContext *context) {
                                                               sizeof kMCTessRuns / sizeof *kMCTessRuns, [problems componentsJoinedByString:@"\n"]]);
 }
 
+// Extended-range 10-bit textures (XR10): the codes the GPU leaves in a surface, what it reads from codes the CPU wrote, blending,
+// and a shared texture without a surface. A code is value * 510 + 384; the sRGB formats store the curve, with the sign.
+static void MCTest51(MCContext *context) {
+    id device = context.device;
+    if (![device respondsToSelector:NSSelectorFromString(@"supportsExtendedXR10Formats")] || ![[device valueForKey:@"supportsExtendedXR10Formats"] boolValue])
+        MCSkip(@"no extended-range 10-bit formats");
+    const NSUInteger width = 64, height = 32;
+    NSMutableArray<NSString *> *problems = [NSMutableArray array];
+    std::vector<simd_float4> colours(width);
+    for (NSUInteger i = 0; i < width; i++) {
+        const float v = -1 + float(i) * 3 / (width - 1);
+        colours[i] = simd_make_float4(v, 1 - v, v * v - 0.3f, float(i) / (width - 1));
+    }
+    const auto curved = [](float c) { const float a = fabsf(c); return copysignf(a <= 0.0031308f ? a * 12.92f : 1.055f * powf(a, 1 / 2.4f) - 0.055f, c); };
+    const auto linear = [](float c) { const float a = fabsf(c); return copysignf(a <= 0.04045f ? a / 12.92f : powf((a + 0.055f) / 1.055f, 2.4f), c); };
+    // Blending gets colours the formats have: Apple's GPU limits the others to the range before it blends, FP16 behind the format does not.
+    const auto inside = [](simd_float4 c) { return simd_clamp(c, simd_make_float4(-0.75f, -0.75f, -0.75f, 0), simd_make_float4(1.25f, 1.25f, 1.25f, 1)); };
+    id<MTLComputePipelineState> read = MCComputePipeline(context, @"mc_read_columns");
+    id<MTLBuffer> values = [context.device newBufferWithLength:width * 2 * sizeof(simd_float4) options:MTLResourceStorageModeShared];
+    for (NSUInteger number = 550; number <= 555; number++) {
+        const MTLPixelFormat format = static_cast<MTLPixelFormat>(number);
+        const bool sRGB = number & 1, planar = number < 552, wide = !planar && number < 554, opaque = number >= 554;
+        const uint32_t fourCC = planar ? 'b3a8' : wide ? 'w40a' : 'w30r';
+        const NSUInteger element = wide ? 8 : 4, rowBytes = (width * element + 255) & ~255ul;
+        NSMutableDictionary *properties = [@{(__bridge NSString *)kIOSurfaceWidth: @(width), (__bridge NSString *)kIOSurfaceHeight: @(height),
+                                             (__bridge NSString *)kIOSurfacePixelFormat: @(fourCC)} mutableCopy];
+        if (planar) {
+            const NSUInteger second = 16384;
+            NSMutableArray *planes = [NSMutableArray array];
+            for (NSUInteger plane = 0; plane < 2; plane++) {
+                const NSUInteger row = plane ? 256 : rowBytes;
+                [planes addObject:@{(__bridge NSString *)kIOSurfacePlaneWidth: @(width), (__bridge NSString *)kIOSurfacePlaneHeight: @(height),
+                                    (__bridge NSString *)kIOSurfacePlaneBytesPerElement: @(plane ? 1 : 4), (__bridge NSString *)kIOSurfacePlaneBytesPerRow: @(row),
+                                    (__bridge NSString *)kIOSurfacePlaneOffset: @(plane * second), (__bridge NSString *)kIOSurfacePlaneSize: @(row * height)}];
+            }
+            properties[(__bridge NSString *)kIOSurfacePlaneInfo] = planes;
+            properties[(__bridge NSString *)kIOSurfaceAllocSize] = @(second * 2);
+        } else {
+            properties[(__bridge NSString *)kIOSurfaceBytesPerElement] = @(element);
+            properties[(__bridge NSString *)kIOSurfaceBytesPerRow] = @(rowBytes);
+        }
+        IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+        MCRequire(surface != nullptr, @"IOSurfaceCreate returned null");
+        @try {
+            const auto code = [&](float v, bool colour) { return int(fminf(fmaxf(rintf((colour && sRGB ? curved(v) : v) * 510 + 384), 0), 1023)); };
+            const auto value = [&](int c, bool colour) { const float v = (float(c) - 384) / 510; return colour && sRGB ? linear(v) : v; };
+            // Red, green, blue and alpha of a column of the first row.
+            const auto codes = [&](const uint8_t *bytes, NSUInteger x) {
+                if (wide) {
+                    uint16_t w[4]; memcpy(w, bytes + x * 8, 8);
+                    return simd_make_int4(w[2] >> 6, w[1] >> 6, w[0] >> 6, w[3] >> 6);
+                }
+                uint32_t w; memcpy(&w, bytes + x * 4, 4);
+                return simd_make_int4(w >> 20 & 1023, w >> 10 & 1023, w & 1023, w >> 30);
+            };
+            const auto fail = [&](NSString *what) { if (problems.count < 12) [problems addObject:[NSString stringWithFormat:@"format %lu: %@", (unsigned long)number, what]]; };
+            MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:width height:height mipmapped:NO];
+            descriptor.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            descriptor.storageMode = MTLStorageModeShared;
+            id<MTLTexture> texture = [context.device newTextureWithDescriptor:descriptor iosurface:surface plane:0];
+            id<MTLTexture> alone = planar ? nil : [context.device newTextureWithDescriptor:descriptor];
+            if (!texture || (!alone && !planar)) { fail(@"no texture"); continue; }
+            if (texture.pixelFormat != format || texture.iosurface != surface) fail(@"the texture does not say what it was made of");
+            MTLRenderPipelineDescriptor *state = [[MTLRenderPipelineDescriptor alloc] init];
+            state.vertexFunction = MCFunction(context, @"mc_fullscreen_vertex");
+            state.fragmentFunction = MCFunction(context, @"mc_column_fragment");
+            state.colorAttachments[0].pixelFormat = format;
+            id<MTLRenderPipelineState> plain = MCRenderPipeline(context, state, @"XR10");
+            state.colorAttachments[0].blendingEnabled = YES;
+            state.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+            state.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            state.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+            state.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+            id<MTLRenderPipelineState> blend = MCRenderPipeline(context, state, @"XR10 blending");
+            const auto encode = [&](id<MTLCommandBuffer> commandBuffer, id<MTLTexture> target, id<MTLRenderPipelineState> pipeline, MTLLoadAction load) {
+                MTLRenderPassDescriptor *pass = MCRenderPass(target, load, MTLStoreActionStore);
+                pass.colorAttachments[0].clearColor = MTLClearColorMake(0.25, -0.25, 1.1, 0.5);
+                id<MTLRenderCommandEncoder> encoder = [commandBuffer renderCommandEncoderWithDescriptor:pass];
+                MCRequire(encoder != nil, @"renderCommandEncoderWithDescriptor: returned nil");
+                [encoder setRenderPipelineState:pipeline];
+                std::vector<simd_float4> source = colours;
+                if (load == MTLLoadActionLoad) for (simd_float4 &c : source) c = inside(c);
+                [encoder setFragmentBytes:source.data() length:source.size() * sizeof(simd_float4) atIndex:0];
+                [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [encoder endEncoding];
+            };
+            const auto readBack = [&](id<MTLCommandBuffer> commandBuffer, id<MTLTexture> source) {
+                id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
+                [encoder setComputePipelineState:read];
+                [encoder setTexture:source atIndex:0];
+                [encoder setBuffer:values offset:0 atIndex:0];
+                [encoder dispatchThreads:MTLSizeMake(width, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
+                [encoder endEncoding];
+                MCWaitForCommandBuffer(commandBuffer);
+            };
+            // Blended colours are compared where Apple's GPU has nothing to limit: in the sRGB formats it limits what lies under them too.
+            simd_float4 (^stored)(NSUInteger) = nil;
+            const auto limited = [&](NSUInteger x) { return simd_any(stored(width - 1 - x).xyz > 1.24f) || simd_any(stored(width - 1 - x).xyz < -0.5f); };
+            const auto checkCodes = [&](const uint8_t *bytes, const uint8_t *alphas, simd_float4 (^expected)(NSUInteger), NSString *what, int tolerance = 1) {
+                for (NSUInteger x = 0; x < width; x++) {
+                    if (tolerance > 1 && limited(x)) continue;
+                    const simd_float4 v = expected(x);
+                    const simd_int4 got = codes(bytes, x);
+                    const int a = planar && alphas ? alphas[x] : got.w;
+                    const simd_int4 want = simd_make_int4(code(v.x, true), code(v.y, true), code(v.z, true),
+                                                          opaque ? 3 : planar ? int(rintf(fminf(fmaxf(v.w, 0), 1) * 255)) : code(v.w, false));
+                    if (abs(got.x - want.x) > tolerance || abs(got.y - want.y) > tolerance || abs(got.z - want.z) > tolerance || (!(planar && !alphas) && abs(a - want.w) > 1)) {
+                        fail([NSString stringWithFormat:@"%@, column %lu holds %d %d %d %d, not %d %d %d %d", what, (unsigned long)x, got.x, got.y, got.z, a,
+                                                        want.x, want.y, want.z, want.w]);
+                        return;
+                    }
+                }
+            };
+            // Off by one code, as the codes may be: 0.006 at the bright end of the curve.
+            const auto checkValues = [&](simd_float4 (^expected)(NSUInteger), bool half, NSString *what, float tolerance = 0.0075f) {
+                const simd_float4 *got = static_cast<const simd_float4 *>(values.contents) + (half ? width : 0);
+                for (NSUInteger x = 0; x < width - half; x++) {
+                    if (tolerance > 0.01f && limited(x)) continue;
+                    const simd_float4 want = half ? (expected(x) + expected(x + 1)) / 2 : expected(x);
+                    if (simd_reduce_max(simd_abs(got[x] - want)) > (half ? 0.02f : tolerance) || got[x].x != got[x].x) {
+                        fail([NSString stringWithFormat:@"%@, column %lu reads as %.4f %.4f %.4f %.4f, not %.4f %.4f %.4f %.4f", what, (unsigned long)x, got[x].x, got[x].y,
+                                                        got[x].z, got[x].w, want.x, want.y, want.z, want.w]);
+                        return;
+                    }
+                }
+            };
+            simd_float4 (^drawn)(NSUInteger) = ^(NSUInteger x) { return colours[x]; };
+            stored = ^(NSUInteger x) {
+                const simd_float4 c = colours[x];
+                return simd_make_float4(value(code(c.x, true), true), value(code(c.y, true), true), value(code(c.z, true), true),
+                                        opaque ? 1 : planar ? c.w : value(code(c.w, false), false));
+            };
+            const auto locked = [&](void (^body)(uint8_t *, uint8_t *), bool write) {
+                MCRequire(IOSurfaceLock(surface, write ? 0 : kIOSurfaceLockReadOnly, nullptr) == KERN_SUCCESS, @"IOSurfaceLock failed");
+                uint8_t *first = static_cast<uint8_t *>(planar ? IOSurfaceGetBaseAddressOfPlane(surface, 0) : IOSurfaceGetBaseAddress(surface));
+                body(first, planar ? static_cast<uint8_t *>(IOSurfaceGetBaseAddressOfPlane(surface, 1)) : nullptr);
+                IOSurfaceUnlock(surface, write ? 0 : kIOSurfaceLockReadOnly, nullptr);
+            };
+            // Drawn, and read in the next command buffer by a texture of its own on the surface.
+            id<MTLCommandBuffer> commandBuffer = [context.queue commandBuffer];
+            encode(commandBuffer, texture, plain, MTLLoadActionClear);
+            [commandBuffer commit];
+            id<MTLTexture> second = [context.device newTextureWithDescriptor:descriptor iosurface:surface plane:0];
+            readBack([context.queue commandBuffer], second);
+            locked(^(uint8_t *bytes, uint8_t *alphas) { checkCodes(bytes, alphas, drawn, @"drawn"); }, false);
+            checkValues(stored, false, @"drawn");
+            if (!sRGB) checkValues(stored, true, @"between two columns");
+            // The CPU writes the columns in reverse; the GPU reads them, then blends over them.
+            simd_float4 (^reversed)(NSUInteger) = ^(NSUInteger x) { return stored(width - 1 - x); };
+            locked(^(uint8_t *bytes, uint8_t *alphas) {
+                for (NSUInteger y = 0; y < height; y++) {
+                    uint8_t *row = bytes + y * rowBytes;
+                    std::vector<uint8_t> old(row, row + width * element);
+                    for (NSUInteger x = 0; x < width; x++) memcpy(row + x * element, &old[(width - 1 - x) * element], element);
+                    if (alphas) std::reverse(alphas + y * 256, alphas + y * 256 + width);
+                }
+            }, true);
+            readBack([context.queue commandBuffer], texture);
+            checkValues(reversed, false, @"written by the CPU");
+            commandBuffer = [context.queue commandBuffer];
+            encode(commandBuffer, texture, blend, MTLLoadActionLoad);
+            readBack(commandBuffer, texture);
+            simd_float4 (^blended)(NSUInteger) = ^(NSUInteger x) {
+                const simd_float4 under = reversed(x), over = inside(colours[x]);
+                simd_float4 v = over * over.w + under * (1 - over.w);
+                v.w = under.w;
+                return v;
+            };
+            simd_float4 (^blendedStored)(NSUInteger) = ^(NSUInteger x) {
+                const simd_float4 v = blended(x);
+                return simd_make_float4(value(code(v.x, true), true), value(code(v.y, true), true), value(code(v.z, true), true), v.w);
+            };
+            locked(^(uint8_t *bytes, uint8_t *alphas) { checkCodes(bytes, alphas, blended, @"blended", 3); }, false);
+            readBack([context.queue commandBuffer], texture);
+            checkValues(blendedStored, false, @"blended", 0.02f);
+            // Without a surface: the codes come out of getBytes and go in through replaceRegion.
+            if (alone) {
+                commandBuffer = [context.queue commandBuffer];
+                encode(commandBuffer, alone, plain, MTLLoadActionDontCare);
+                MCWaitForCommandBuffer(commandBuffer);
+                std::vector<uint8_t> bytes(width * element * height);
+                [alone getBytes:bytes.data() bytesPerRow:width * element fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
+                checkCodes(bytes.data(), nullptr, drawn, @"getBytes");
+                std::vector<uint8_t> turned(width * element);
+                for (NSUInteger x = 0; x < width; x++) memcpy(&turned[x * element], &bytes[(width - 1 - x) * element], element);
+                [alone replaceRegion:MTLRegionMake2D(0, 0, width, 1) mipmapLevel:0 withBytes:turned.data() bytesPerRow:width * element];
+                readBack([context.queue commandBuffer], alone);
+                checkValues(reversed, false, @"replaceRegion");
+            }
+        } @finally {
+            CFRelease(surface);
+        }
+    }
+    MCRequire(problems.count == 0, [problems componentsJoinedByString:@"\n"]);
+}
+
 // The integer functions against the same arithmetic in 64 bits, or 128 for the products.
 template <typename T> static void MCCheckIntegerFunctions(MCContext *context, NSString *name) {
     using Limits = std::numeric_limits<T>;
@@ -3469,6 +3666,282 @@ static void MCTest47(MCContext *context) {
     run("the copy after that reset", "-rb-", copy, nil, nil, NO);
 }
 
+// Indirect command buffers beyond render bundles: dispatches, and commands the CPU never sees, whose pipeline states and buffers come
+// from a kernel; execution ranges a kernel wrote. Commands run in the command buffer whose kernel encodes them, and in later ones.
+static void MCTest52(MCContext *context) {
+    if (![context.device supportsFamily:MTLGPUFamilyApple3] && ![context.device supportsFamily:MTLGPUFamilyMac2]) MCSkip(@"no indirect command buffers");
+    const auto kernel = [&](NSString *name) {
+        MTLComputePipelineDescriptor *descriptor = [[MTLComputePipelineDescriptor alloc] init];
+        descriptor.computeFunction = MCFunction(context, name);
+        descriptor.supportIndirectCommandBuffers = YES;
+        NSError *error = nil;
+        id<MTLComputePipelineState> state = [context.device newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionNone reflection:nil error:&error];
+        MCRequire(state != nil && state.supportIndirectCommandBuffers, [NSString stringWithFormat:@"%@: %@", name, error.localizedDescription]);
+        return state;
+    };
+    NSArray<id<MTLComputePipelineState>> *kernels = @[kernel(@"mc_commands_fill"), kernel(@"mc_commands_fold")];
+    NSMutableArray<id<MTLRenderPipelineState>> *draws = [NSMutableArray array];
+    for (int i = 0; i < 2; i++) {
+        MTLRenderPipelineDescriptor *descriptor = [[MTLRenderPipelineDescriptor alloc] init];
+        descriptor.vertexFunction = MCFunction(context, @"mc_commands_vertex");
+        descriptor.fragmentFunction = MCFunction(context, i ? @"mc_commands_swapped_fragment" : @"mc_commands_fragment");
+        descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        descriptor.supportIndirectCommandBuffers = YES;
+        [draws addObject:MCRenderPipeline(context, descriptor, @"quad for indirect commands")];
+    }
+    id<MTLComputePipelineState> writeRange = MCComputePipeline(context, @"mc_commands_range");
+    id<MTLBuffer> range = MCBuffer(context, 16, MTLResourceStorageModePrivate);
+    const auto encodeRange = [&](id<MTLCommandBuffer> commandBuffer, uint32_t location, uint32_t length) {
+        const uint32_t value[2] = {location, length};
+        id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
+        [encoder setComputePipelineState:writeRange];
+        [encoder setBuffer:range offset:8 atIndex:0];
+        [encoder setBytes:value length:sizeof(value) atIndex:1];
+        [encoder dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [encoder endEncoding];
+    };
+    const auto newCommands = [&](MTLIndirectCommandType types, BOOL inherit) {
+        MTLIndirectCommandBufferDescriptor *descriptor = [[MTLIndirectCommandBufferDescriptor alloc] init];
+        descriptor.commandTypes = types;
+        descriptor.inheritBuffers = inherit;
+        descriptor.inheritPipelineState = inherit;
+        if (types & (MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed)) {
+            descriptor.maxVertexBufferBindCount = 1;
+            descriptor.maxFragmentBufferBindCount = 1;
+        } else {
+            descriptor.maxKernelBufferBindCount = inherit ? 0 : 2;
+            descriptor.maxKernelThreadgroupMemoryBindCount = 1;
+        }
+        id<MTLIndirectCommandBuffer> commands = [context.device newIndirectCommandBufferWithDescriptor:descriptor maxCommandCount:4 options:MTLResourceStorageModePrivate];
+        MCRequire(commands != nil && commands.size == 4, @"newIndirectCommandBufferWithDescriptor: failed");
+        return commands;
+    };
+    const auto arguments = [&](NSString *function, id<MTLIndirectCommandBuffer> commands) {
+        id<MTLArgumentEncoder> encoder = [MCFunction(context, function) newArgumentEncoderWithBufferIndex:0];
+        MCRequire(encoder != nil, @"newArgumentEncoderWithBufferIndex: returned nil");
+        id<MTLBuffer> buffer = MCBuffer(context, encoder.encodedLength, MTLResourceStorageModeShared);
+        [encoder setArgumentBuffer:buffer offset:0];
+        [encoder setIndirectCommandBuffer:commands atIndex:0];
+        for (NSUInteger i = 0; i < 2; i++) {
+            [encoder setComputePipelineState:kernels[i] atIndex:1 + i];
+            [encoder setRenderPipelineState:draws[i] atIndex:3 + i];
+        }
+        return buffer;
+    };
+
+    // Dispatches: 0 fills 60 elements, 1 folds 64 of them after it, 2 fills others, 3 is never encoded.
+    id<MTLBuffer> output = MCBuffer(context, 128 * sizeof(uint32_t), MTLResourceStorageModeShared);
+    id<MTLBuffer> values = MCBuffer(context, 3 * 256, MTLResourceStorageModeShared);
+    for (uint32_t i = 0; i < 3; i++) static_cast<uint32_t *>(values.contents)[64 * i] = 5 + 2 * i;
+    const auto dispatch = [&](NSString *what, uint32_t ran, void (^encode)(id<MTLCommandBuffer>)) {
+        uint32_t want[128];
+        uint32_t *got = static_cast<uint32_t *>(output.contents);
+        for (uint32_t i = 0; i < 128; i++) want[i] = got[i] = 1000 + i;
+        for (uint32_t i = 0; (ran & 1) && i < 60; i++) want[i] = 5 + i;
+        if (ran & 2) {
+            uint32_t old[64];
+            std::memcpy(old, want, sizeof(old));
+            for (uint32_t i = 0; i < 64; i++) want[i] = 7 * old[i ^ 1];
+        }
+        for (uint32_t i = 0; (ran & 4) && i < 60; i++) want[64 + i] = 9 + i;
+        id<MTLCommandBuffer> commandBuffer = [context.queue commandBuffer];
+        encode(commandBuffer);
+        MCWaitForCommandBuffer(commandBuffer);
+        for (uint32_t i = 0; i < 128; i++) {
+            MCRequire(got[i] == want[i], [NSString stringWithFormat:@"%@: element %u is %u, not %u", what, i, got[i], want[i]]);
+        }
+    };
+    const auto begin = [&](id<MTLCommandBuffer> commandBuffer) {
+        id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
+        [encoder useResource:output usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        [encoder useResource:values usage:MTLResourceUsageRead];
+        return encoder;
+    };
+    const MTLIndirectCommandType dispatches = MTLIndirectCommandTypeConcurrentDispatch | MTLIndirectCommandTypeConcurrentDispatchThreads;
+    id<MTLIndirectCommandBuffer> own = newCommands(dispatches, NO), theirs = newCommands(dispatches, NO), inheriting = newCommands(dispatches, YES);
+    for (NSUInteger i = 0; i < 3; i++) {
+        id<MTLIndirectComputeCommand> command = [own indirectComputeCommandAtIndex:i];
+        [command setComputePipelineState:kernels[i == 1]];
+        [command setKernelBuffer:output offset:i == 2 ? 256 : 0 atIndex:0];
+        [command setKernelBuffer:values offset:256 * i atIndex:1];
+        if (i == 1) {
+            [command setThreadgroupMemoryLength:64 atIndex:0];
+            [command setBarrier];
+            [command concurrentDispatchThreadgroups:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
+        } else {
+            [command concurrentDispatchThreads:MTLSizeMake(60, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
+        }
+    }
+    dispatch(@"dispatches the CPU encoded, a range a kernel wrote", 4, ^(id<MTLCommandBuffer> commandBuffer) {
+        encodeRange(commandBuffer, 2, 2);
+        id<MTLComputeCommandEncoder> encoder = begin(commandBuffer);
+        [encoder executeCommandsInBuffer:own indirectBuffer:range indirectBufferOffset:8];
+        [encoder endEncoding];
+    });
+    dispatch(@"dispatches the CPU encoded", 7, ^(id<MTLCommandBuffer> commandBuffer) {
+        id<MTLComputeCommandEncoder> encoder = begin(commandBuffer);
+        [encoder executeCommandsInBuffer:own withRange:NSMakeRange(0, 3)];
+        [encoder endEncoding];
+    });
+    [[inheriting indirectComputeCommandAtIndex:0] concurrentDispatchThreads:MTLSizeMake(60, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
+    dispatch(@"a dispatch with the encoder's state, and the encoder's own after commands with theirs", 5, ^(id<MTLCommandBuffer> commandBuffer) {
+        id<MTLComputeCommandEncoder> encoder = begin(commandBuffer);
+        [encoder setComputePipelineState:kernels[0]];
+        [encoder setBuffer:output offset:0 atIndex:0];
+        [encoder setBuffer:values offset:0 atIndex:1];
+        [encoder executeCommandsInBuffer:inheriting withRange:NSMakeRange(0, 1)];
+        [encoder endEncoding];
+        encoder = begin(commandBuffer);
+        [encoder executeCommandsInBuffer:own withRange:NSMakeRange(2, 1)];
+        [encoder endEncoding];
+    });
+    id<MTLComputePipelineState> encodeKernels = MCComputePipeline(context, @"mc_commands_encode_kernels");
+    id<MTLBuffer> kernelArguments = arguments(@"mc_commands_encode_kernels", theirs);
+    const auto encodeKernelCommands = [&](id<MTLComputeCommandEncoder> encoder) {
+        [encoder setComputePipelineState:encodeKernels];
+        [encoder useResource:theirs usage:MTLResourceUsageWrite];
+        [encoder setBuffer:kernelArguments offset:0 atIndex:0];
+        [encoder setBuffer:output offset:0 atIndex:1];
+        [encoder setBuffer:values offset:0 atIndex:2];
+        [encoder dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
+    };
+    dispatch(@"dispatches a kernel encoded, in the same encoder", 7, ^(id<MTLCommandBuffer> commandBuffer) {
+        id<MTLComputeCommandEncoder> encoder = begin(commandBuffer);
+        encodeKernelCommands(encoder);
+        [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [encoder executeCommandsInBuffer:theirs withRange:NSMakeRange(0, 4)];
+        [encoder endEncoding];
+    });
+    dispatch(@"dispatches a kernel encoded, in the next command buffer", 3, ^(id<MTLCommandBuffer> commandBuffer) {
+        id<MTLComputeCommandEncoder> encoder = begin(commandBuffer);
+        [encoder executeCommandsInBuffer:theirs withRange:NSMakeRange(0, 2)];
+        [encoder endEncoding];
+    });
+    dispatch(@"dispatches after a blit reset them", 0, ^(id<MTLCommandBuffer> commandBuffer) {
+        id<MTLComputeCommandEncoder> first = begin(commandBuffer);
+        encodeKernelCommands(first);
+        [first endEncoding];
+        id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
+        [blit resetCommandsInBuffer:theirs withRange:NSMakeRange(0, 4)];
+        [blit endEncoding];
+        id<MTLComputeCommandEncoder> encoder = begin(commandBuffer);
+        [encoder executeCommandsInBuffer:theirs withRange:NSMakeRange(0, 4)];
+        [encoder endEncoding];
+    });
+    dispatch(@"dispatches and their range from kernels", 6, ^(id<MTLCommandBuffer> commandBuffer) {
+        encodeRange(commandBuffer, 1, 3);
+        id<MTLComputeCommandEncoder> encoder = begin(commandBuffer);
+        encodeKernelCommands(encoder);
+        [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [encoder executeCommandsInBuffer:theirs indirectBuffer:range indirectBufferOffset:8];
+        [encoder endEncoding];
+    });
+
+    // Draws: four quads side by side, the fourth from the encoder itself.
+    const NSUInteger width = 64, height = 16;
+    id<MTLBuffer> vertices = MCBuffer(context, 16 * sizeof(simd_float2), MTLResourceStorageModeShared);
+    for (int q = 0; q < 4; q++) {
+        const float l = -1 + 0.5f * q, r = l + 0.5f;
+        const simd_float2 strip[4] = {{l, -1}, {r, -1}, {l, 1}, {r, 1}};
+        std::memcpy(static_cast<simd_float2 *>(vertices.contents) + 4 * q, strip, sizeof(strip));
+    }
+    const uint16_t list[9] = {0, 0, 0, 0, 1, 2, 2, 1, 3};
+    id<MTLBuffer> indices = MCBuffer(context, sizeof(list), MTLResourceStorageModeShared);
+    std::memcpy(indices.contents, list, sizeof(list));
+    id<MTLBuffer> colours = MCBuffer(context, 4 * 256, MTLResourceStorageModeShared);
+    const simd_float4 quad[4] = {{1, 0, 0, 1}, {1, 0, 0, 1}, {0, 1, 0, 1}, {1, 1, 0, 1}};
+    for (int i = 0; i < 4; i++) static_cast<simd_float4 *>(colours.contents)[16 * i] = quad[i];
+    id<MTLTexture> target = MCTexture(context, MTLPixelFormatRGBA8Unorm, width, height, MTLStorageModePrivate, MTLTextureUsageRenderTarget, NO);
+    const MTLIndirectCommandType drawTypes = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
+    id<MTLIndirectCommandBuffer> drawn = newCommands(drawTypes, NO), known = newCommands(drawTypes, NO);
+    id<MTLComputePipelineState> encodeDraws = MCComputePipeline(context, @"mc_commands_encode_draws");
+    id<MTLBuffer> drawArguments = arguments(@"mc_commands_encode_draws", drawn);
+    const auto encodeDrawCommands = [&](id<MTLCommandBuffer> commandBuffer, uint32_t turn) {
+        id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
+        [encoder setComputePipelineState:encodeDraws];
+        [encoder useResource:drawn usage:MTLResourceUsageWrite];
+        [encoder setBuffer:drawArguments offset:0 atIndex:0];
+        [encoder setBuffer:vertices offset:0 atIndex:1];
+        [encoder setBuffer:indices offset:0 atIndex:2];
+        [encoder setBuffer:colours offset:0 atIndex:3];
+        [encoder setBytes:&turn length:sizeof(turn) atIndex:4];
+        [encoder dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
+        [encoder endEncoding];
+    };
+    const auto use = [&](id<MTLRenderCommandEncoder> encoder) {
+        [encoder useResource:vertices usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+        [encoder useResource:indices usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+        [encoder useResource:colours usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+    };
+    const auto ownState = [&](id<MTLRenderCommandEncoder> encoder) {
+        [encoder setRenderPipelineState:draws[0]];
+        [encoder setVertexBuffer:vertices offset:12 * sizeof(simd_float2) atIndex:0];
+        [encoder setFragmentBuffer:colours offset:3 * 256 atIndex:0];
+    };
+    // '-' the clear colour, 'r', 'g', 'b' and 'y' the quads'.
+    const auto show = [&](const char *what, const char *want, void (^before)(id<MTLCommandBuffer>), void (^inside)(id<MTLRenderCommandEncoder>), BOOL parallel) {
+        id<MTLCommandBuffer> commandBuffer = [context.queue commandBuffer];
+        if (before) before(commandBuffer);
+        MTLRenderPassDescriptor *pass = MCRenderPass(target, MTLLoadActionClear, MTLStoreActionStore);
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+        id<MTLParallelRenderCommandEncoder> outer = parallel ? [commandBuffer parallelRenderCommandEncoderWithDescriptor:pass] : nil;
+        id<MTLRenderCommandEncoder> encoder = parallel ? [outer renderCommandEncoder] : [commandBuffer renderCommandEncoderWithDescriptor:pass];
+        MCRequire(encoder != nil, @"no render command encoder");
+        id<MTLRenderCommandEncoder> second = parallel ? [outer renderCommandEncoder] : encoder;
+        use(encoder);
+        if (!parallel) ownState(encoder);
+        inside(encoder);
+        if (parallel) ownState(second);
+        [second drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        [encoder endEncoding];
+        if (parallel) {
+            [second endEncoding];
+            [outer endEncoding];
+        }
+        MCWaitForCommandBuffer(commandBuffer);
+        NSData *readback = MCReadPrivateTexture(context, target, 0, 0);
+        for (NSUInteger y = 0; y < height; y++) for (NSUInteger x = 0; x < width; x++) {
+            const char c = want[x * 4 / width];
+            const uint8_t pixel[4] = {uint8_t(c == 'r' || c == 'y' ? 255 : 0), uint8_t(c == 'g' || c == 'y' ? 255 : 0), uint8_t(c == 'b' ? 255 : 0), 255};
+            MCRequirePixel(readback, MCAlign(width * 4, 256), x, y, pixel, 0, [NSString stringWithUTF8String:what]);
+        }
+    };
+    for (NSUInteger i = 0; i < 3; i++) {
+        id<MTLIndirectRenderCommand> command = [known indirectRenderCommandAtIndex:i];
+        [command setRenderPipelineState:draws[i & 1]];
+        [command setVertexBuffer:vertices offset:4 * i * sizeof(simd_float2) atIndex:0];
+        [command setFragmentBuffer:colours offset:256 * i atIndex:0];
+        [command drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:1 baseInstance:0];
+    }
+    show("draws the CPU encoded, a range a kernel wrote", "-bgy", ^(id<MTLCommandBuffer> commandBuffer) { encodeRange(commandBuffer, 1, 2); },
+         ^(id<MTLRenderCommandEncoder> encoder) { [encoder executeCommandsInBuffer:known indirectBuffer:range indirectBufferOffset:8]; }, NO);
+    void (^all)(id<MTLRenderCommandEncoder>) = ^(id<MTLRenderCommandEncoder> encoder) { [encoder executeCommandsInBuffer:drawn withRange:NSMakeRange(0, 4)]; };
+    show("draws a kernel encoded", "rbgy", ^(id<MTLCommandBuffer> commandBuffer) { encodeDrawCommands(commandBuffer, 0); }, all, NO);
+    show("the same draws in the next command buffer", "rbgy", nil, all, NO);
+    show("draws of the other kind, encoded after a blit reset them", "brgy", ^(id<MTLCommandBuffer> commandBuffer) {
+        id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
+        [blit resetCommandsInBuffer:drawn withRange:NSMakeRange(0, 4)];
+        [blit endEncoding];
+        encodeDrawCommands(commandBuffer, 1);
+    }, all, NO);
+    show("draws and their range from kernels", "-bgy", ^(id<MTLCommandBuffer> commandBuffer) {
+        encodeDrawCommands(commandBuffer, 0);
+        encodeRange(commandBuffer, 1, 3);
+    }, ^(id<MTLRenderCommandEncoder> encoder) { [encoder executeCommandsInBuffer:drawn indirectBuffer:range indirectBufferOffset:8]; }, NO);
+    show("draws a kernel encoded, in a parallel encoder", "brgy", ^(id<MTLCommandBuffer> commandBuffer) { encodeDrawCommands(commandBuffer, 1); }, all, YES);
+    // Three frames in flight, each with other commands: the last one is what is seen.
+    for (uint32_t turn = 0; turn < 2; turn++) {
+        id<MTLCommandBuffer> commandBuffer = [context.queue commandBuffer];
+        encodeDrawCommands(commandBuffer, turn);
+        id<MTLRenderCommandEncoder> encoder = [commandBuffer renderCommandEncoderWithDescriptor:MCRenderPass(target, MTLLoadActionClear, MTLStoreActionStore)];
+        use(encoder);
+        all(encoder);
+        [encoder endEncoding];
+        [commandBuffer commit];
+    }
+    show("the third of three frames in flight", "rbgy", ^(id<MTLCommandBuffer> commandBuffer) { encodeDrawCommands(commandBuffer, 0); }, all, NO);
+}
+
 static NSArray<NSString *> *MCCaseNames(void) {
     return @[
         @"01 shared buffer contents read/write",
@@ -3521,6 +3994,8 @@ static NSArray<NSString *> *MCCaseNames(void) {
         @"48 exact texture copies: RGB9E5, RGBA8Snorm and RG16Snorm cubes, and RGB9E5 mipmaps",
         @"49 IOSurfaceLock waits for the GPU work that uses the surface",
         @"50 tessellation: patches, their indices, factors, partition modes and winding",
+        @"51 extended-range 10-bit textures: codes in a surface, reading, blending",
+        @"52 indirect commands: dispatches, whole commands from kernels, ranges from buffers",
     ];
 }
 
@@ -3599,6 +4074,9 @@ static NSArray<NSArray<NSString *> *> *MCCaseSelectors(void) {
         @[@"setTessellationFactorBuffer:offset:instanceStride:", @"setTessellationFactorScale:",
           @"drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:",
           @"drawIndexedPatches:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:indirectBuffer:indirectBufferOffset:"],
+        @[@"supportsExtendedXR10Formats", @"newTextureWithDescriptor:iosurface:plane:", @"getBytes:bytesPerRow:fromRegion:mipmapLevel:"],
+        @[@"indirectComputeCommandAtIndex:", @"setComputePipelineState:atIndex:", @"setRenderPipelineState:atIndex:", @"executeCommandsInBuffer:withRange:",
+          @"executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:", @"parallelRenderCommandEncoderWithDescriptor:"],
     ];
 }
 
@@ -3654,6 +4132,8 @@ static void MCRunCaseBody(MCContext *context, NSUInteger index) {
         case 47: MCTest48(context); break;
         case 48: MCTest49(context); break;
         case 49: MCTest50(context); break;
+        case 50: MCTest51(context); break;
+        case 51: MCTest52(context); break;
         default: MCRequire(NO, @"invalid fixed test index");
     }
 }

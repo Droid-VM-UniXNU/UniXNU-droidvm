@@ -157,6 +157,16 @@ fragment float4 mc_tess_fragment(MCTessOutput input [[stage_in]], bool front [[f
     return front ? float4(8.0 / 255, 0, 0, 0) : float4(0, 0, 8.0 / 255, 0);
 }
 
+// Case 51: a colour for each column, and what a texture reads as and samples as between two columns.
+fragment float4 mc_column_fragment(MCVertexOut input [[stage_in]], constant float4 *colours [[buffer(0)]]) {
+    return colours[uint(input.position.x)];
+}
+kernel void mc_read_columns(texture2d<float> source [[texture(0)]], device float4 *output [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    const uint width = source.get_width();
+    output[i] = source.read(uint2(i, 0));
+    output[i + width] = source.sample(sampler(filter::linear), float2((i + 1.0f) / width, 0.5f / source.get_height()));
+}
+
 fragment float4 mc_benchmark_color_fragment(constant float4 &color [[buffer(0)]]) {
     return color;
 }
@@ -252,3 +262,53 @@ kernel void mc_command_encode(device const ushort *indices [[buffer(0)]], device
     else if (i == 1) command.reset();
     else if (i == 2) command.draw_primitives(primitive_type::triangle_strip, 8u, 4u, 1u, 0u);
 }
+
+// Case 52: commands that shaders encode whole, with pipeline states and buffers of their choice, and the ranges to execute.
+struct MCEncode {
+    command_buffer commands [[id(0)]];
+    array<compute_pipeline_state, 2> kernels [[id(1)]];
+    array<render_pipeline_state, 2> draws [[id(3)]];
+};
+kernel void mc_commands_fill(device uint *output [[buffer(0)]], constant uint &value [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    output[i] = value + i;
+}
+// Neighbours exchange what they hold, through threadgroup memory.
+kernel void mc_commands_fold(device uint *output [[buffer(0)]], constant uint &value [[buffer(1)]], threadgroup uint *shared [[threadgroup(0)]],
+                             uint i [[thread_position_in_grid]], uint local [[thread_position_in_threadgroup]]) {
+    shared[local] = output[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    output[i] = value * shared[local ^ 1];
+}
+kernel void mc_commands_encode_kernels(constant MCEncode &target [[buffer(0)]], device uint *output [[buffer(1)]], constant uint *values [[buffer(2)]],
+                                       uint i [[thread_position_in_grid]]) {
+    compute_command command(target.commands, i);
+    command.reset();
+    if (i == 3) return;
+    command.set_compute_pipeline_state(target.kernels[i == 1]);
+    command.set_kernel_buffer(output + (i == 2 ? 64 : 0), 0);
+    command.set_kernel_buffer(values + 64 * i, 1);
+    if (i == 1) {
+        command.set_threadgroup_memory_length(64, 0);
+        command.set_barrier();
+        command.concurrent_dispatch_threadgroups(uint3(4, 1, 1), uint3(16, 1, 1));
+    } else {
+        command.concurrent_dispatch_threads(uint3(60, 1, 1), uint3(16, 1, 1));
+    }
+}
+// Draws quads 0 to 2, with and without indices in turn, and the other way round when `turn` is 1.
+kernel void mc_commands_encode_draws(constant MCEncode &target [[buffer(0)]], device const float2 *vertices [[buffer(1)]],
+                                     device const ushort *indices [[buffer(2)]], constant float4 *colours [[buffer(3)]], constant uint &turn [[buffer(4)]],
+                                     uint i [[thread_position_in_grid]]) {
+    render_command command(target.commands, i);
+    command.reset();
+    if (i == 3) return;
+    command.set_render_pipeline_state(target.draws[(i + turn) & 1]);
+    command.set_vertex_buffer(vertices + 4 * i, 0);
+    command.set_fragment_buffer(colours + 16 * i, 0);
+    if (((i + turn) & 1) == 0) command.draw_indexed_primitives(primitive_type::triangle, 6u, indices + 3, 1u, 0u, 0u);
+    else command.draw_primitives(primitive_type::triangle_strip, 0u, 4u, 1u, 0u);
+}
+kernel void mc_commands_range(device uint2 *range [[buffer(0)]], constant uint2 &value [[buffer(1)]]) { *range = value; }
+vertex float4 mc_commands_vertex(uint vertexID [[vertex_id]], device const float2 *vertices [[buffer(0)]]) { return float4(vertices[vertexID], 0, 1); }
+fragment float4 mc_commands_fragment(constant float4 &colour [[buffer(0)]]) { return colour; }
+fragment float4 mc_commands_swapped_fragment(constant float4 &colour [[buffer(0)]]) { return colour.bgra; }

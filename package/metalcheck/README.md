@@ -56,6 +56,8 @@ Metal Check is a fixed, deterministic correctness probe for selected public Meta
 | 48 | Texture copies that must be exact: RGB9E5Float, RGBA8Snorm and RG16Snorm cubes sent by the CPU, copied to another texture and out to a buffer; and the blit encoder's mipmaps of RGB9E5Float |
 | 49 | `IOSurfaceLock` once a long draw into the surface is scheduled and still runs: a read lock sees the whole drawing, and what a write lock's holder writes is not drawn over |
 | 50 | Tessellation, 64 draws: quad and triangle patches, patch and control point indices, the four factor steps and partition modes, the factor scale and limit, instances, indirect draws, winding, and factors that drop a patch. What each patch saw, where it was evaluated (against Apple's GPU) and that every pixel is drawn once |
+| 51 | The six extended-range 10-bit formats (`BGR10_XR`, `BGRA10_XR`, the planar one QuartzCore uses, and their sRGB forms): the codes in a surface the GPU drew into, what it reads of codes the CPU wrote, filtering, blending, and a shared texture without a surface |
+| 52 | Indirect command buffers beyond render bundles: dispatches from the CPU and from a kernel, with pipeline states, buffers, threadgroup memory and barriers; draws a kernel encodes whole, in the same command buffer, the next, after a blit reset, in a parallel encoder and with three frames in flight; execution ranges a kernel wrote |
 
 Cases 19 and 30 are optional: 19 may report `SKIP` when `supportsTextureSampleCount:4` is false, 30 when linear textures need rows of 64 bytes or more. Every other case is required; an unexpected `SKIP`, missing resource or pipeline, command error, or oracle mismatch is a `FAIL`.
 
