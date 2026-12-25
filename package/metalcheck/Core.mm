@@ -8,6 +8,8 @@
 #import <mach/mach.h>
 #include <sys/mman.h>
 #include <vector>
+#include <algorithm>
+#include <limits>
 #import <objc/message.h>
 
 #include <cmath>
@@ -2842,6 +2844,108 @@ static void MCTest44(MCContext *context) {
     }
 }
 
+// The integer functions against the same arithmetic in 64 bits, or 128 for the products.
+template <typename T> static void MCCheckIntegerFunctions(MCContext *context, NSString *name) {
+    using Limits = std::numeric_limits<T>;
+    std::vector<T> values = {0, 1, 2, 3, 5, 7, Limits::max(), (T)(Limits::max() - 1), (T)(Limits::max() / 2), (T)(Limits::max() / 2 + 1),
+                             Limits::min(), (T)(Limits::min() + 1), (T)(Limits::min() / 2), (T)~0, (T)~1, (T)0x55555555, (T)0x33cc33cc};
+    std::vector<T> input;
+    for (T x : values) for (T y : values) for (T z : {(T)0, (T)1, Limits::max(), Limits::min(), (T)~0}) { input.push_back(x); input.push_back(y); input.push_back(z); }
+    const NSUInteger count = input.size() / 3;
+    id<MTLBuffer> in = MCBuffer(context, input.size() * sizeof(T), MTLResourceStorageModeShared);
+    id<MTLBuffer> out = MCBuffer(context, count * 9 * sizeof(T), MTLResourceStorageModeShared);
+    std::memcpy(in.contents, input.data(), input.size() * sizeof(T));
+    id<MTLComputePipelineState> pipeline = MCComputePipeline(context, name);
+    id<MTLCommandBuffer> commandBuffer = [context.queue commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
+    MCRequire(encoder != nil, @"computeCommandEncoder returned nil");
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:in offset:0 atIndex:0];
+    [encoder setBuffer:out offset:0 atIndex:1];
+    [encoder dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(MIN(pipeline.maxTotalThreadsPerThreadgroup, 64u), 1, 1)];
+    [encoder endEncoding];
+    MCWaitForCommandBuffer(commandBuffer);
+    const T *got = static_cast<const T *>(out.contents);
+    static const char *const functions[9] = {"addsat", "subsat", "hadd", "rhadd", "mulhi", "madhi", "madsat", "max3", "min3"};
+    const auto saturate = [](__int128 v) { return (T)(v > Limits::max() ? (__int128)Limits::max() : v < Limits::min() ? (__int128)Limits::min() : v); };
+    for (NSUInteger i = 0; i < count; i++) {
+        const __int128 x = input[3 * i], y = input[3 * i + 1], z = input[3 * i + 2];
+        const T high = (T)((x * y) >> (8 * sizeof(T)));
+        const T want[9] = {saturate(x + y), saturate(x - y), (T)((x + y) >> 1), (T)((x + y + 1) >> 1), high, (T)(high + (T)z), saturate(x * y + z),
+                           (T)std::max(std::max(x, y), z), (T)std::min(std::min(x, y), z)};
+        for (int f = 0; f < 9; f++) {
+            MCRequire(got[9 * i + f] == want[f], [NSString stringWithFormat:@"%@: %s(%lld, %lld, %lld) = %lld, not %lld", name, functions[f],
+                                                  (long long)x, (long long)y, (long long)z, (long long)got[9 * i + f], (long long)want[f]]);
+        }
+    }
+}
+
+static void MCTest45(MCContext *context) {
+    MCCheckIntegerFunctions<int32_t>(context, @"mc_integer_int");
+    MCCheckIntegerFunctions<uint32_t>(context, @"mc_integer_uint");
+    MCCheckIntegerFunctions<int16_t>(context, @"mc_integer_short");
+    MCCheckIntegerFunctions<uint16_t>(context, @"mc_integer_ushort");
+    MCCheckIntegerFunctions<int8_t>(context, @"mc_integer_char");
+    MCCheckIntegerFunctions<uint8_t>(context, @"mc_integer_uchar");
+}
+
+// WebKit's WebGPU checks the indices of an indexed draw in the pass itself: a vertex function without rasterization writes the draw's indirect
+// arguments, a barrier follows, and the draw reads them. The left quad's indices are good; one of the right quad's is past the vertices.
+static void MCTest46(MCContext *context) {
+    const NSUInteger width = 64, height = 32;
+    simd_float2 positions[8] = {{-1, -1}, {0, -1}, {0, 1}, {-1, 1}, {0, -1}, {1, -1}, {1, 1}, {0, 1}};
+    uint16_t indices[12] = {0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7};
+    const uint32_t limits[2][2] = {{8, 0}, {8, 1}};    // vertices, base vertex: 7 + 1 is the first index outside
+    id<MTLBuffer> vertices = MCBuffer(context, sizeof(positions) + sizeof(simd_float2), MTLResourceStorageModeShared);
+    id<MTLBuffer> indexBuffer = MCBuffer(context, sizeof(indices), MTLResourceStorageModeShared);
+    std::memcpy(vertices.contents, positions, sizeof(positions));
+    std::memcpy(indexBuffer.contents, indices, sizeof(indices));
+    id<MTLBuffer> arguments = MCBuffer(context, 2 * 32, MTLResourceStorageModeShared);
+    id<MTLTexture> color = MCTexture(context, MTLPixelFormatRGBA8Unorm, width, height, MTLStorageModePrivate, MTLTextureUsageRenderTarget, NO);
+    MTLRenderPipelineDescriptor *descriptor = [[MTLRenderPipelineDescriptor alloc] init];
+    descriptor.vertexFunction = MCFunction(context, @"mc_quad_vertex");
+    descriptor.fragmentFunction = MCFunction(context, @"mc_red_fragment");
+    descriptor.vertexDescriptor = MCQuadVertexDescriptor();
+    descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    id<MTLRenderPipelineState> draw = MCRenderPipeline(context, descriptor, @"quad");
+    descriptor = [[MTLRenderPipelineDescriptor alloc] init];
+    descriptor.vertexFunction = MCFunction(context, @"mc_index_clamp_vertex");
+    descriptor.rasterizationEnabled = NO;
+    descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    id<MTLRenderPipelineState> clamp = MCRenderPipeline(context, descriptor, @"index check without rasterization");
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t *words = static_cast<uint32_t *>(arguments.contents);
+        for (int i = 0; i < 2; i++) { const uint32_t w[5] = {6, 1, (uint32_t)(6 * i), 0, 0}; std::memcpy(words + 8 * i, w, sizeof(w)); }
+        id<MTLCommandBuffer> commandBuffer = [context.queue commandBuffer];
+        MCRequire(commandBuffer != nil, @"commandBuffer returned nil");
+        MTLRenderPassDescriptor *renderPass = MCRenderPass(color, MTLLoadActionClear, MTLStoreActionStore);
+        renderPass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+        id<MTLRenderCommandEncoder> encoder = [commandBuffer renderCommandEncoderWithDescriptor:renderPass];
+        MCRequire(encoder != nil, @"renderCommandEncoderWithDescriptor: returned nil");
+        for (int i = 0; i < 2; i++) {
+            [encoder setRenderPipelineState:clamp];
+            [encoder setVertexBuffer:indexBuffer offset:(NSUInteger)i * 12 atIndex:0];
+            [encoder setVertexBuffer:arguments offset:(NSUInteger)i * 32 atIndex:1];
+            [encoder setVertexBytes:limits[pass == 1 && i == 1] length:sizeof(limits[0]) atIndex:2];
+            [encoder drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:6];
+            [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:MTLRenderStageVertex beforeStages:MTLRenderStageVertex];
+            [encoder setRenderPipelineState:draw];
+            [encoder setVertexBuffer:vertices offset:0 atIndex:0];
+            [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:MTLIndexTypeUInt16 indexBuffer:indexBuffer indexBufferOffset:0
+                            indirectBuffer:arguments indirectBufferOffset:(NSUInteger)i * 32];
+        }
+        [encoder endEncoding];
+        MCWaitForCommandBuffer(commandBuffer);
+        MCRequire(words[1] == 1 && words[9] == (pass ? 0 : 1), [NSString stringWithFormat:@"pass %d: the check left %u and %u instances", pass, words[1], words[9]]);
+        NSData *readback = MCReadPrivateTexture(context, color, 0, 0);
+        const uint8_t red[4] = {255, 0, 0, 255}, black[4] = {0, 0, 0, 255};
+        const NSUInteger rowBytes = MCAlign(width * 4, 256);
+        for (NSUInteger y = 0; y < height; y++) for (NSUInteger x = 0; x < width; x++) {
+            MCRequirePixel(readback, rowBytes, x, y, x < width / 2 || pass == 0 ? red : black, 0, @"checked indexed draws");
+        }
+    }
+}
+
 static NSArray<NSString *> *MCCaseNames(void) {
     return @[
         @"01 shared buffer contents read/write",
@@ -2888,6 +2992,8 @@ static NSArray<NSString *> *MCCaseNames(void) {
         @"42 a tiled texture written by the GPU and read by the CPU, and the other way",
         @"43 waiting for an empty command buffer waits for the earlier ones' completed handlers",
         @"44 a texture written with replaceRegion and read at once by work of another queue",
+        @"45 integer functions: saturating, halving, high half, max3 and min3",
+        @"46 an index check without rasterization that writes the next draw's indirect arguments (WebGPU)",
     ];
 }
 
@@ -2955,6 +3061,9 @@ static NSArray<NSArray<NSString *> *> *MCCaseSelectors(void) {
         @[@"addCompletedHandler:", @"commit", @"waitUntilCompleted"],
         @[@"replaceRegion:mipmapLevel:withBytes:bytesPerRow:", @"getBytes:bytesPerRow:fromRegion:mipmapLevel:", @"newCommandQueue",
           @"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"],
+        @[@"metal::addsat", @"metal::subsat", @"metal::hadd", @"metal::rhadd", @"metal::mulhi", @"metal::madhi", @"metal::madsat", @"metal::max3", @"metal::min3"],
+        @[@"MTLRenderPipelineDescriptor.rasterizationEnabled", @"memoryBarrierWithScope:afterStages:beforeStages:",
+          @"drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:"],
     ];
 }
 
@@ -3004,6 +3113,8 @@ static void MCRunCaseBody(MCContext *context, NSUInteger index) {
         case 41: MCTest42(context); break;
         case 42: MCTest43(context); break;
         case 43: MCTest44(context); break;
+        case 44: MCTest45(context); break;
+        case 45: MCTest46(context); break;
         default: MCRequire(NO, @"invalid fixed test index");
     }
 }

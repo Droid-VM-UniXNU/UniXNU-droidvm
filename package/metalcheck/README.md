@@ -50,6 +50,8 @@ Metal Check is a fixed, deterministic correctness probe for selected public Meta
 | 42 | A tiled texture written by the GPU and read by the CPU (`getBytes`), and written by the CPU (`replaceRegion`) and read by the GPU |
 | 43 | An empty command buffer's `waitUntilCompleted` returns after the completed handlers of the command buffers before it have run, as an app expects that frees what they use (GFXBench's semaphores) |
 | 44 | A 512x512 texture written with `replaceRegion` is read by work of another queue committed right after, with no wait between, and by `getBytes` at once |
+| 45 | `addsat`, `subsat`, `hadd`, `rhadd`, `mulhi`, `madhi`, `madsat`, `max3` and `min3` of 8-, 16- and 32-bit integers at the edges of their ranges |
+| 46 | WebKit's WebGPU index check: a vertex function without rasterization writes the next draw's indirect arguments, a barrier follows, and only the draws whose indices are good appear |
 
 Cases 19 and 30 are optional: 19 may report `SKIP` when `supportsTextureSampleCount:4` is false, 30 when linear textures need rows of 64 bytes or more. Every other case is required; an unexpected `SKIP`, missing resource or pipeline, command error, or oracle mismatch is a `FAIL`.
 

@@ -172,3 +172,28 @@ fragment float4 mc_texture_sample_fragment(MCUVOut input [[stage_in]],
                                           sampler imageSampler [[sampler(0)]]) {
     return image.sample(imageSampler, input.uv);
 }
+
+// Case 45: the integer functions of <metal_integer>, one element per triple of inputs.
+template <typename T>
+static void mc_integer_functions(device const T *in, device T *out, uint i) {
+    const T x = in[3 * i], y = in[3 * i + 1], z = in[3 * i + 2];
+    device T *o = out + 9 * i;
+    o[0] = addsat(x, y); o[1] = subsat(x, y); o[2] = hadd(x, y); o[3] = rhadd(x, y); o[4] = mulhi(x, y);
+    o[5] = madhi(x, y, z); o[6] = madsat(x, y, z); o[7] = max3(x, y, z); o[8] = min3(x, y, z);
+}
+#define MC_INTEGER(T) kernel void mc_integer_##T(device const T *in [[buffer(0)]], device T *out [[buffer(1)]], \
+                                                 uint i [[thread_position_in_grid]]) { mc_integer_functions(in, out, i); }
+MC_INTEGER(int)
+MC_INTEGER(uint)
+MC_INTEGER(short)
+MC_INTEGER(ushort)
+MC_INTEGER(char)
+MC_INTEGER(uchar)
+
+// Case 46: what WebKit's WebGPU runs before an indexed draw whose indices it has not seen: a point per index, no rasterization, and the
+// draw's indirect arguments lose their instances when an index is past the vertices.
+struct MCIndexLimit { uint vertices; uint baseVertex; };
+vertex void mc_index_clamp_vertex(uint vertexID [[vertex_id]], device const ushort *indices [[buffer(0)]],
+                                  device uint *arguments [[buffer(1)]], constant MCIndexLimit &limit [[buffer(2)]]) {
+    if (addsat(uint(indices[vertexID]), limit.baseVertex) >= limit.vertices) arguments[1] = 0;
+}
