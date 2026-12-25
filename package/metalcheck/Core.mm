@@ -2846,7 +2846,7 @@ static void MCTest44(MCContext *context) {
 
 // The shared-exponent format, which a GPU's copy engine may read but not write as itself: words sent to each face and level of a cube by the
 // CPU, copied to another texture and out to a buffer, come back bit for bit; the blit encoder's mipmaps of 2 by 2 blocks of one colour keep
-// that colour. (An Adreno 750 hung in the first of these copies.) RGBA8Snorm beside it: a copy must not turn -128 into -127.
+// that colour. (An Adreno 750 hung in the first of these copies.) RGBA8Snorm and RG16Snorm beside it: a copy must not turn the lowest number into the one above it.
 static void MCCheckExactCopies(MCContext *context, MTLPixelFormat format, NSString *name, uint32_t (*word)(uint32_t)) {
     enum { Side = 256, Levels = 3, Faces = 6 };
     MTLTextureDescriptor *descriptor = [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:format size:Side mipmapped:YES];
@@ -2891,6 +2891,7 @@ static void MCCheckExactCopies(MCContext *context, MTLPixelFormat format, NSStri
 }
 static void MCTest48(MCContext *context) {
     MCCheckExactCopies(context, MTLPixelFormatRGBA8Snorm, @"RGBA8Snorm", [](uint32_t x) { return x; });
+    MCCheckExactCopies(context, MTLPixelFormatRG16Snorm, @"RG16Snorm", [](uint32_t x) { return x & 0x40000000u ? x : (x & 0xffffu) | 0x80000000u; });
     // Mantissas with red's top bit set, exponents 10 to 25: the one way to write each colour.
     const auto shared = [](uint32_t x) { return (x & 0x07ffffffu) | 0x100u | (10u + ((x >> 27) & 15u)) << 27; };
     MCCheckExactCopies(context, MTLPixelFormatRGB9E5Float, @"RGB9E5Float", shared);
@@ -3227,7 +3228,7 @@ static NSArray<NSString *> *MCCaseNames(void) {
         @"45 integer functions: saturating, halving, high half, max3 and min3",
         @"46 an index check without rasterization that writes the next draw's indirect arguments (WebGPU)",
         @"47 indirect command buffers: draws the CPU encodes and shaders change (WebGPU render bundles)",
-        @"48 exact texture copies: RGB9E5 and RGBA8Snorm cubes, and RGB9E5 mipmaps",
+        @"48 exact texture copies: RGB9E5, RGBA8Snorm and RG16Snorm cubes, and RGB9E5 mipmaps",
     ];
 }
 
