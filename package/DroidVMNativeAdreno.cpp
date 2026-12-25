@@ -352,6 +352,11 @@ IOReturn waitFence(Connection *c, const NativeAdrenoAbiWaitFence &in) {
     IOLockUnlock(c->fenceLock);
     return status;
 }
+// The UBWC version the part's memory controller is set to, which the host does not report: UBWC 4 on the A7xx, 5 on the first A8xx (the
+// 830), 6 on the second (the 840). A chip id's bytes from the top are generation, core, major and patch.
+uint32_t ubwcVersion(uint32_t chipId) {
+    return chipId >> 24 < 0x44 ? 4 : (chipId >> 8 & 0xff) < 0x0a ? 5 : 6;
+}
 void deviceInfo(const Connection *c, NativeAdrenoAbiDeviceInfo &out) {
     out = {};
     out.chip_id = uint32_t(c->caps.chipId);
@@ -365,7 +370,7 @@ void deviceInfo(const Connection *c, NativeAdrenoAbiDeviceInfo &out) {
     // and 3, eight-channel macrotiles (Turnip's tu_knl_darwin_virtgpu.cc has the same).
     out.ubwc_swizzle = c->caps.ubwcSwizzle ? uint32_t(c->caps.ubwcSwizzle) : 6;
     out.macrotile_mode = c->caps.macrotileMode ? uint32_t(c->caps.macrotileMode) : 1;
-    out.ubwc_version = 4;
+    out.ubwc_version = ubwcVersion(uint32_t(c->caps.chipId));
     out.flags = NativeAdrenoDeviceClientIova | (c->caps.hasCachedCoherent ? NativeAdrenoDeviceCachedCoherent : 0);
 }
 // MTLGPUPriority (0 high, 1 normal, 2 low, 3 disabled, 4 normal-high, 5 real-time) as a submitqueue priority (0 highest, the last the
