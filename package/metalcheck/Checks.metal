@@ -123,6 +123,14 @@ fragment float4 mc_bgra_fragment() {
     return float4(1.0f, 0.25f, 0.0f, 1.0f);
 }
 
+// Case 49: a colour that takes the GPU a while (MCSlowColour), the same for every pixel but computed in each: the compiler does not
+// know that no position reaches 4096.
+fragment float4 mc_slow_fragment(MCVertexOut input [[stage_in]], constant uint2 &work [[buffer(0)]]) {
+    uint x = work.x + (uint(input.position.x) >> 12);
+    for (uint i = 0; i < work.y; i++) x = x * 1664525u + 1013904223u;
+    return float4(uint4(x >> 24, x >> 16, x >> 8, x) & 255u) / 255.0;
+}
+
 fragment float4 mc_benchmark_color_fragment(constant float4 &color [[buffer(0)]]) {
     return color;
 }

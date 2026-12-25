@@ -2924,6 +2924,94 @@ static void MCTest48(MCContext *context) {
     }
 }
 
+// IOSurfaceLock waits for the GPU work that uses the surface: the CPU then reads what the GPU drew, and what the CPU writes is not
+// drawn over by that work (WebKit's canvases do both). The app itself waits until the work is scheduled and no longer, as Apple's
+// lock does not see a command buffer before that.
+static uint32_t MCSlowColour(uint32_t x, uint32_t rounds) {
+    for (uint32_t i = 0; i < rounds; i++) x = x * 1664525u + 1013904223u;
+    return x;   // red in the top byte; BGRA8 has it as the third byte, alpha as the fourth
+}
+static void MCTest49(MCContext *context) {
+    const NSUInteger side = 1024, rowBytes = side * 4;
+    const uint32_t rounds = 2000;
+    NSDictionary *properties = @{
+        (__bridge NSString *)kIOSurfaceWidth: @(side),
+        (__bridge NSString *)kIOSurfaceHeight: @(side),
+        (__bridge NSString *)kIOSurfaceBytesPerElement: @4,
+        (__bridge NSString *)kIOSurfaceBytesPerRow: @(rowBytes),
+        (__bridge NSString *)kIOSurfaceAllocSize: @(rowBytes * side),
+        (__bridge NSString *)kIOSurfacePixelFormat: @(0x42475241u),
+    };
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+    MCRequire(surface != nullptr, @"IOSurfaceCreate returned null");
+    @try {
+        MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                              width:side height:side mipmapped:NO];
+        descriptor.storageMode = MTLStorageModeShared;
+        descriptor.usage = MTLTextureUsageRenderTarget;
+        id<MTLTexture> texture = [context.device newTextureWithDescriptor:descriptor iosurface:surface plane:0];
+        MCRequire(texture != nil, @"newTextureWithDescriptor:iosurface:plane: returned nil");
+        id<MTLRenderPipelineState> pipeline = MCSimpleRenderPipeline(context, @"mc_fullscreen_vertex", @"mc_slow_fragment",
+                                                                     MTLPixelFormatBGRA8Unorm, 1);
+        const auto draw = [&](uint32_t start) {
+            const uint32_t work[2] = {start, rounds};
+            id<MTLCommandBuffer> commandBuffer = [context.queue commandBuffer];
+            MTLRenderPassDescriptor *pass = MCRenderPass(texture, MTLLoadActionClear, MTLStoreActionStore);
+            pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+            id<MTLRenderCommandEncoder> encoder = [commandBuffer renderCommandEncoderWithDescriptor:pass];
+            MCRequire(encoder != nil, @"renderCommandEncoderWithDescriptor: returned nil");
+            [encoder setRenderPipelineState:pipeline];
+            [encoder setFragmentBytes:work length:sizeof work atIndex:0];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [encoder endEncoding];
+            [commandBuffer commit];
+            [commandBuffer waitUntilScheduled];
+            return commandBuffer;
+        };
+        const auto finish = [](id<MTLCommandBuffer> commandBuffer) {
+            [commandBuffer waitUntilCompleted];
+            MCRequire(commandBuffer.status == MTLCommandBufferStatusCompleted,
+                      [NSString stringWithFormat:@"command buffer failed: %@", commandBuffer.error]);
+        };
+        // Every texel of a few rows, the first and the last among them.
+        const auto check = [&](uint32_t expected, NSString *when) {
+            const uint8_t *bytes = static_cast<const uint8_t *>(IOSurfaceGetBaseAddress(surface));
+            uint32_t wrong = 0, got = 0;
+            for (NSUInteger y = 0; y < side; y += y + 93 < side || y == side - 1 ? 93 : side - 1 - y)
+                for (NSUInteger x = 0; x < side; x++) {
+                    uint32_t texel;
+                    memcpy(&texel, bytes + y * rowBytes + x * 4, 4);
+                    if (texel != expected && !wrong++) got = texel;
+                }
+            return wrong ? [NSString stringWithFormat:@"%@: %u texels differ, the first is 0x%08x, not 0x%08x", when, wrong, got, expected] : nil;
+        };
+        for (uint32_t round = 0; round < 4; round++) {
+            const uint32_t start = 0x1234567u * (round + 1), colour = MCSlowColour(start, rounds);
+            const uint32_t drawn = (colour >> 8 & 0xffu) | (colour >> 16 & 0xffu) << 8 | (colour >> 24) << 16 | colour << 24;
+            id<MTLCommandBuffer> commandBuffer = draw(start);
+            MCRequire(IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) == KERN_SUCCESS, @"IOSurfaceLock (read) failed");
+            NSString *problem = check(drawn, [NSString stringWithFormat:@"round %u, read while the GPU draws", round]);
+            IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+            finish(commandBuffer);
+            MCRequire(problem == nil, problem);
+
+            commandBuffer = draw(~start);
+            MCRequire(IOSurfaceLock(surface, 0, nullptr) == KERN_SUCCESS, @"IOSurfaceLock (write) failed");
+            const uint32_t written = 0xff000000u | start;
+            uint32_t *texels = static_cast<uint32_t *>(IOSurfaceGetBaseAddress(surface));
+            for (NSUInteger i = 0; i < side * side; i++) texels[i] = written;
+            IOSurfaceUnlock(surface, 0, nullptr);
+            finish(commandBuffer);
+            MCRequire(IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) == KERN_SUCCESS, @"IOSurfaceLock (read) failed");
+            problem = check(written, [NSString stringWithFormat:@"round %u, written by the CPU while the GPU draws", round]);
+            IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+            MCRequire(problem == nil, problem);
+        }
+    } @finally {
+        CFRelease(surface);
+    }
+}
+
 // The integer functions against the same arithmetic in 64 bits, or 128 for the products.
 template <typename T> static void MCCheckIntegerFunctions(MCContext *context, NSString *name) {
     using Limits = std::numeric_limits<T>;
@@ -3229,6 +3317,7 @@ static NSArray<NSString *> *MCCaseNames(void) {
         @"46 an index check without rasterization that writes the next draw's indirect arguments (WebGPU)",
         @"47 indirect command buffers: draws the CPU encodes and shaders change (WebGPU render bundles)",
         @"48 exact texture copies: RGB9E5, RGBA8Snorm and RG16Snorm cubes, and RGB9E5 mipmaps",
+        @"49 IOSurfaceLock waits for the GPU work that uses the surface",
     ];
 }
 
@@ -3303,6 +3392,7 @@ static NSArray<NSArray<NSString *> *> *MCCaseSelectors(void) {
           @"copyIndirectCommandBuffer:sourceRange:destination:destinationIndex:", @"resetCommandsInBuffer:withRange:"],
         @[@"replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:",
           @"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:", @"generateMipmapsForTexture:"],
+        @[@"newTextureWithDescriptor:iosurface:plane:", @"waitUntilScheduled", @"IOSurfaceLock", @"IOSurfaceUnlock"],
     ];
 }
 
@@ -3356,6 +3446,7 @@ static void MCRunCaseBody(MCContext *context, NSUInteger index) {
         case 45: MCTest46(context); break;
         case 46: MCTest47(context); break;
         case 47: MCTest48(context); break;
+        case 48: MCTest49(context); break;
         default: MCRequire(NO, @"invalid fixed test index");
     }
 }
