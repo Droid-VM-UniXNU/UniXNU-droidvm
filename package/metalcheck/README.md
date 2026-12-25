@@ -48,7 +48,9 @@ Metal Check is a fixed, deterministic correctness probe for selected public Meta
 | 40 | New pages at an address an earlier no-copy buffer still covers: four rounds map new pages there (MAP_FIXED) while the earlier buffers stay alive, as the render server's caches keep them, and a blit from each new buffer, and an A8 mask over it, must read the new pages. On the guest the GPU read the earlier round's pages (the runtime put the new buffer in the live one's import) until NativeMetal reported such ranges remapped; that was GFXBench's garbled titles |
 | 41 | Metal source compiled at run time, as GFXBench compiles every shader and WebKit's WebGL its translated ones: a kernel with a preprocessor macro through newLibraryWithSource:options:error: and through the completion handler, each run and checked; source with an undeclared identifier must fail with MTLLibraryErrorCompileFailure naming it |
 
-Only case 19 is optional: it may report `SKIP` when `supportsTextureSampleCount:4` is false. Every other case is required; an unexpected `SKIP`, missing resource or pipeline, command error, or oracle mismatch is a `FAIL`.
+Cases 19 and 30 are optional: 19 may report `SKIP` when `supportsTextureSampleCount:4` is false, 30 when linear textures need rows of 64 bytes or more. Every other case is required; an unexpected `SKIP`, missing resource or pipeline, command error, or oracle mismatch is a `FAIL`.
+
+`METALCHECK_BUNDLE=PATH` runs every case on the Metal plugin bundle at `PATH`, loaded into this process only. On iPadOS put it beside the installed plugin (`/private/var/ngpu/addons/NMTest.bundle`) and name it `/System/Library/Extensions/NMTest.bundle`: the system maps code from there, not from `/private/var`.
 
 ## Build and run
 

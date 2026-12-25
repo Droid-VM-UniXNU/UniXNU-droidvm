@@ -62,7 +62,7 @@ MACOS_AIR.unlink(missing_ok=True)
 COMMON_FLAGS = ['-std=c++17', '-fobjc-arc', '-O2', '-Wall', '-Wextra', '-Werror',
                 '-Wno-deprecated-declarations']
 FRAMEWORKS = ['-framework', 'Foundation', '-framework', 'Metal', '-framework', 'IOSurface',
-              '-framework', 'QuartzCore']
+              '-framework', 'QuartzCore', '-framework', 'IOKit']
 SOURCES = [SOURCE_DIR / 'Core.mm', SOURCE_DIR / 'App.mm']
 
 subprocess.run(['xcrun', 'clang++', '-target', TARGET, '-isysroot', IOS_SDK,

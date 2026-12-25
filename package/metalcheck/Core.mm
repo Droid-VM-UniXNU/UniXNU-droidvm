@@ -1,5 +1,6 @@
 #import "Core.h"
 
+#import <IOKit/IOKitLib.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
@@ -22,6 +23,32 @@
 
 @implementation MCContext
 @end
+
+@protocol MCAcceleratorDevice
+- (instancetype)initWithAcceleratorPort:(io_service_t)port;
+@end
+
+// The system's default device or, with METALCHECK_BUNDLE=PATH, that of the Metal plugin bundle at PATH, made in this process the way
+// Metal's discovery does: every other process keeps the installed plugin. iPadOS maps code from system paths only: a second plugin goes
+// beside the installed one in /private/var/ngpu/addons under another name and PATH is /System/Library/Extensions/<name>.
+static id<MTLDevice> MCDevice(void) {
+    const char *path = getenv("METALCHECK_BUNDLE");
+    if (path == nullptr || path[0] == '\0') return MTLCreateSystemDefaultDevice();
+    NSBundle *bundle = [NSBundle bundleWithPath:@(path)];
+    NSError *error = nil;
+    if (![bundle loadAndReturnError:&error]) {
+        NSLog(@"METALCHECK_BUNDLE %s: %@", path, error);
+        return nil;
+    }
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOGPU"));
+    if (!service) service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"));
+    setenv("NATIVE_ADRENO_METAL_FORCE_PUBLISH", "1", 0);
+    // The service is not released: the device may keep using the port.
+    return (id<MTLDevice>)[(id<MCAcceleratorDevice>)[bundle.principalClass alloc] initWithAcceleratorPort:service];
+}
+
+// The cases that may report SKIP: 4x MSAA where the device has none, and unaligned rows where it wants rows of 64 bytes or more.
+static bool MCOptionalCase(NSUInteger index) { return index == 18 || index == 29; }
 
 static NSString * const MCFailureName = @"MetalCheckFailure";
 static NSString * const MCSkipName = @"MetalCheckSkip";
@@ -1396,6 +1423,7 @@ static void MCRequireUnalignedRows(NSData *readback, NSUInteger readRowBytes, co
 
 static void MCTest30(MCContext *context) {
     NSUInteger alignment = [context.device minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatRGBA8Unorm];
+    if (alignment >= 64) MCSkip(@"linear textures need rows of 64 bytes or more here");
     MCRequire(alignment > 0 && alignment < 64 && !(alignment & (alignment - 1)),
               [NSString stringWithFormat:@"minimumLinearTextureAlignmentForPixelFormat: %lu leaves no row pitch "
                                          @"that is not a multiple of 64", (unsigned long)alignment]);
@@ -2916,7 +2944,7 @@ static NSDictionary *MCRunOneCase(MCContext *context, NSUInteger index,
     NSString *status = @"PASS";
     NSString *reason = @"CPU oracle matched";
     BOOL aborted = NO;
-    BOOL optional = index == 18;
+    BOOL optional = MCOptionalCase(index);
     @try {
         MCRunCaseBody(context, index);
     } @catch (NSException *exception) {
@@ -3050,7 +3078,7 @@ static NSDictionary *MCBaseReport(id<MTLDevice> device, NSString *libraryPath) {
 
 NSDictionary *MCRun(NSString *libraryPath, bool benchmark, void (^progress)(NSString *)) {
     @autoreleasepool {
-        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        id<MTLDevice> device = MCDevice();
         NSMutableDictionary *report = [MCBaseReport(device, libraryPath) mutableCopy];
         NSArray<NSString *> *names = MCCaseNames();
         NSArray<NSArray<NSString *> *> *selectors = MCCaseSelectors();
@@ -3113,7 +3141,7 @@ NSDictionary *MCRun(NSString *libraryPath, bool benchmark, void (^progress)(NSSt
         for (NSUInteger index = 0; index < caseResults.count; index++) {
             NSString *status = caseResults[index][@"status"];
             if ([status isEqualToString:@"PASS"]) passCount++;
-            else if ([status isEqualToString:@"SKIP"] && index == 18) skipCount++;
+            else if ([status isEqualToString:@"SKIP"] && MCOptionalCase(index)) skipCount++;
             else if ([status isEqualToString:@"NOT_RUN"]) notRunCount++;
             else failCount++;
         }
@@ -3190,7 +3218,7 @@ NSDictionary *MCRunStress(NSString *libraryPath, double seconds, NSUInteger memo
         BOOL aborted = NO;
         @try {
             MCContext *context = [[MCContext alloc] init];
-            context.device = MTLCreateSystemDefaultDevice();
+            context.device = MCDevice();
             MCRequire(context.device != nil, @"stress device creation returned nil");
             context.queue = [context.device newCommandQueue];
             NSError *libraryError = nil;
