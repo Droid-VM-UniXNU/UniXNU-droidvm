@@ -49,6 +49,7 @@ Metal Check is a fixed, deterministic correctness probe for selected public Meta
 | 41 | Metal source compiled at run time, as GFXBench compiles every shader and WebKit's WebGL its translated ones: a kernel with a preprocessor macro through newLibraryWithSource:options:error: and through the completion handler, each run and checked; source with an undeclared identifier must fail with MTLLibraryErrorCompileFailure naming it |
 | 42 | A tiled texture written by the GPU and read by the CPU (`getBytes`), and written by the CPU (`replaceRegion`) and read by the GPU |
 | 43 | An empty command buffer's `waitUntilCompleted` returns after the completed handlers of the command buffers before it have run, as an app expects that frees what they use (GFXBench's semaphores) |
+| 44 | A 512x512 texture written with `replaceRegion` is read by work of another queue committed right after, with no wait between, and by `getBytes` at once |
 
 Cases 19 and 30 are optional: 19 may report `SKIP` when `supportsTextureSampleCount:4` is false, 30 when linear textures need rows of 64 bytes or more. Every other case is required; an unexpected `SKIP`, missing resource or pipeline, command error, or oracle mismatch is a `FAIL`.
 

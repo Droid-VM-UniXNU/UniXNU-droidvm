@@ -2790,6 +2790,58 @@ static void MCTest43(MCContext *context) {
     }
 }
 
+// An app that animates a texture writes it with replaceRegion and commits, on a queue of its own, the work that reads it, without waiting for
+// anything: that work must see the new texels. 512x512 RGBA for reading only is what a driver may keep tiled or compressed, so that the write is
+// GPU work of the driver's own. Every texture is written twice; the second time follows the first readers' completion.
+static void MCTest44(MCContext *context) {
+    enum { Side = 512, Textures = 6, RowBytes = Side * 4, Bytes = RowBytes * Side };
+    id<MTLCommandQueue> readers = [context.device newCommandQueue];
+    MCRequire(readers != nil, @"newCommandQueue returned nil");
+    NSMutableArray<id<MTLTexture>> *textures = [NSMutableArray array];
+    for (int t = 0; t < Textures; t++) {
+        id<MTLTexture> texture = MCTexture(context, MTLPixelFormatRGBA8Unorm, Side, Side, MTLStorageModeShared, MTLTextureUsageShaderRead, NO);
+        [textures addObject:texture];
+    }
+    id<MTLBuffer> buffer = MCBuffer(context, Bytes * Textures, MTLResourceStorageModeShared);
+    NSMutableData *texels = [NSMutableData dataWithLength:Bytes];
+    uint32_t *words = static_cast<uint32_t *>(texels.mutableBytes);
+    const auto texel = [](int pass, int t, NSUInteger i) { return (uint32_t)((i + 1) * 2654435761u) ^ (uint32_t)((pass * Textures + t + 1) * 0x01030507u); };
+    for (int pass = 0; pass < 2; pass++) {
+        std::memset(buffer.contents, 0, buffer.length);
+        NSMutableArray<id<MTLCommandBuffer>> *commandBuffers = [NSMutableArray array];
+        for (int t = 0; t < Textures; t++) {
+            for (NSUInteger i = 0; i < Side * Side; i++) words[i] = texel(pass, t, i);
+            [textures[t] replaceRegion:MTLRegionMake2D(0, 0, Side, Side) mipmapLevel:0 withBytes:words bytesPerRow:RowBytes];
+            std::memset(words, 0xee, Bytes);    // the bytes are the caller's again
+            id<MTLCommandBuffer> commandBuffer = [readers commandBuffer];
+            MCRequire(commandBuffer != nil, @"commandBuffer returned nil");
+            id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
+            MCRequire(blit != nil, @"blitCommandEncoder returned nil");
+            [blit copyFromTexture:textures[t] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(Side, Side, 1) toBuffer:buffer destinationOffset:(NSUInteger)t * Bytes
+           destinationBytesPerRow:RowBytes destinationBytesPerImage:Bytes];
+            [blit endEncoding];
+            [commandBuffer commit];
+            [commandBuffers addObject:commandBuffer];
+        }
+        for (id<MTLCommandBuffer> commandBuffer in commandBuffers) {
+            [commandBuffer waitUntilCompleted];
+            MCRequire(commandBuffer.status == MTLCommandBufferStatusCompleted, @"a reader did not complete");
+        }
+        for (int t = 0; t < Textures; t++) {
+            const uint32_t *got = reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(buffer.contents) + (NSUInteger)t * Bytes);
+            NSUInteger wrong = 0, first = 0;
+            for (NSUInteger i = 0; i < Side * Side; i++) if (got[i] != texel(pass, t, i) && !wrong++) first = i;
+            MCRequire(wrong == 0, [NSString stringWithFormat:@"pass %d, texture %d: %lu of %d texels are not the ones written last (first at %lu,%lu: 0x%08x)",
+                                   pass, t, (unsigned long)wrong, Side * Side, (unsigned long)(first % Side), (unsigned long)(first / Side), got[first]]);
+        }
+        for (NSUInteger i = 0; i < Side * Side; i++) words[i] = texel(pass, 0, i);
+        [textures[0] replaceRegion:MTLRegionMake2D(0, 0, Side, Side) mipmapLevel:0 withBytes:words bytesPerRow:RowBytes];
+        NSData *back = MCReadSharedTexture(textures[0], 0, 0, RowBytes);    // and the CPU reads it at once
+        MCRequire(back.length == Bytes && std::memcmp(back.bytes, words, Bytes) == 0, [NSString stringWithFormat:@"pass %d: getBytes does not return the texels just written", pass]);
+    }
+}
+
 static NSArray<NSString *> *MCCaseNames(void) {
     return @[
         @"01 shared buffer contents read/write",
@@ -2835,6 +2887,7 @@ static NSArray<NSString *> *MCCaseNames(void) {
         @"41 Metal source compiled at run time, synchronously and through the completion handler",
         @"42 a tiled texture written by the GPU and read by the CPU, and the other way",
         @"43 waiting for an empty command buffer waits for the earlier ones' completed handlers",
+        @"44 a texture written with replaceRegion and read at once by work of another queue",
     ];
 }
 
@@ -2900,6 +2953,8 @@ static NSArray<NSArray<NSString *> *> *MCCaseSelectors(void) {
           @"getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:", @"replaceRegion:mipmapLevel:withBytes:bytesPerRow:",
           @"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"],
         @[@"addCompletedHandler:", @"commit", @"waitUntilCompleted"],
+        @[@"replaceRegion:mipmapLevel:withBytes:bytesPerRow:", @"getBytes:bytesPerRow:fromRegion:mipmapLevel:", @"newCommandQueue",
+          @"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"],
     ];
 }
 
@@ -2948,6 +3003,7 @@ static void MCRunCaseBody(MCContext *context, NSUInteger index) {
         case 40: MCTest41(context); break;
         case 41: MCTest42(context); break;
         case 42: MCTest43(context); break;
+        case 43: MCTest44(context); break;
         default: MCRequire(NO, @"invalid fixed test index");
     }
 }
