@@ -12,6 +12,8 @@
 
 #include <cmath>
 #include <cstdint>
+#include <unistd.h>
+#include <atomic>
 #include <cstring>
 #include <initializer_list>
 
@@ -2758,6 +2760,36 @@ static void MCTest42(MCContext *context) {
     }
 }
 
+// An app ends its rendering by waiting for one last command buffer, with nothing in it and no handler of its own, and then frees what the
+// earlier ones' completed handlers use. GFXBench frees its semaphores there, which abort when they are freed in use.
+static void MCTest43(MCContext *context) {
+    id<MTLBuffer> buffer = MCBuffer(context, 4096, MTLResourceStorageModeShared);
+    for (int round = 0; round < 20; round++) {
+        static std::atomic<int> handled;
+        handled = 0;
+        for (int n = 0; n < 3; n++) {
+            id<MTLCommandBuffer> commandBuffer = [context.queue commandBuffer];
+            MCRequire(commandBuffer != nil, @"commandBuffer returned nil");
+            id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
+            MCRequire(blit != nil, @"blitCommandEncoder returned nil");
+            [blit fillBuffer:buffer range:NSMakeRange(0, 4096) value:(uint8_t)(n + 1)];
+            [blit endEncoding];
+            [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer>) {
+                usleep(2000);
+                handled++;
+            }];
+            [commandBuffer commit];
+        }
+        id<MTLCommandBuffer> last = [context.queue commandBuffer];
+        MCRequire(last != nil, @"commandBuffer returned nil");
+        [last commit];
+        [last waitUntilCompleted];
+        const int seen = handled.load();
+        for (int wait = 0; handled.load() < 3 && wait < 2000; wait++) usleep(1000);    // the next round counts from 0
+        MCRequire(seen == 3, [NSString stringWithFormat:@"round %d: the wait returned after %d of 3 handlers", round, seen]);
+    }
+}
+
 static NSArray<NSString *> *MCCaseNames(void) {
     return @[
         @"01 shared buffer contents read/write",
@@ -2802,6 +2834,7 @@ static NSArray<NSString *> *MCCaseNames(void) {
         @"40 new pages at an address an earlier no-copy buffer still covers",
         @"41 Metal source compiled at run time, synchronously and through the completion handler",
         @"42 a tiled texture written by the GPU and read by the CPU, and the other way",
+        @"43 waiting for an empty command buffer waits for the earlier ones' completed handlers",
     ];
 }
 
@@ -2866,6 +2899,7 @@ static NSArray<NSArray<NSString *> *> *MCCaseSelectors(void) {
         @[@"copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
           @"getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:", @"replaceRegion:mipmapLevel:withBytes:bytesPerRow:",
           @"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"],
+        @[@"addCompletedHandler:", @"commit", @"waitUntilCompleted"],
     ];
 }
 
@@ -2913,6 +2947,7 @@ static void MCRunCaseBody(MCContext *context, NSUInteger index) {
         case 39: MCTest40(context); break;
         case 40: MCTest41(context); break;
         case 41: MCTest42(context); break;
+        case 42: MCTest43(context); break;
         default: MCRequire(NO, @"invalid fixed test index");
     }
 }
