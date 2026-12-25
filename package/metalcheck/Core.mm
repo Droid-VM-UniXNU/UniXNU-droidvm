@@ -2844,6 +2844,85 @@ static void MCTest44(MCContext *context) {
     }
 }
 
+// The shared-exponent format, which a GPU's copy engine may read but not write as itself: words sent to each face and level of a cube by the
+// CPU, copied to another texture and out to a buffer, come back bit for bit; the blit encoder's mipmaps of 2 by 2 blocks of one colour keep
+// that colour. (An Adreno 750 hung in the first of these copies.) RGBA8Snorm beside it: a copy must not turn -128 into -127.
+static void MCCheckExactCopies(MCContext *context, MTLPixelFormat format, NSString *name, uint32_t (*word)(uint32_t)) {
+    enum { Side = 256, Levels = 3, Faces = 6 };
+    MTLTextureDescriptor *descriptor = [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:format size:Side mipmapped:YES];
+    descriptor.mipmapLevelCount = Levels;
+    descriptor.usage = MTLTextureUsageShaderRead;
+    descriptor.storageMode = MTLStorageModeShared;
+    id<MTLTexture> cube = [context.device newTextureWithDescriptor:descriptor];
+    descriptor.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> copy = [context.device newTextureWithDescriptor:descriptor];
+    MCRequire(cube != nil && copy != nil, [name stringByAppendingString:@": newTextureWithDescriptor returned nil"]);
+    NSUInteger bytes = 0;
+    for (int level = 0; level < Levels; level++) bytes += (NSUInteger)(Side >> level) * (Side >> level) * 4 * Faces;
+    id<MTLBuffer> out = MCBuffer(context, bytes, MTLResourceStorageModeShared);
+    std::vector<uint32_t> texels(Side * Side);
+    const auto texel = [&](int face, int level, uint32_t i) { return word((i + 1) * 2654435761u ^ (uint32_t)(face * Levels + level + 1) * 0x01030507u); };
+    for (int face = 0; face < Faces; face++) for (int level = 0; level < Levels; level++) {
+        const uint32_t side = Side >> level;
+        for (uint32_t i = 0; i < side * side; i++) texels[i] = texel(face, level, i);
+        [cube replaceRegion:MTLRegionMake2D(0, 0, side, side) mipmapLevel:level slice:face withBytes:texels.data() bytesPerRow:side * 4 bytesPerImage:side * side * 4];
+    }
+    id<MTLCommandBuffer> commandBuffer = [context.queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
+    MCRequire(blit != nil, @"blitCommandEncoder returned nil");
+    NSUInteger offset = 0;
+    for (int face = 0; face < Faces; face++) for (int level = 0; level < Levels; level++) {
+        const NSUInteger side = Side >> level;
+        [blit copyFromTexture:cube sourceSlice:face sourceLevel:level sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(side, side, 1)
+                    toTexture:copy destinationSlice:face destinationLevel:level destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit copyFromTexture:copy sourceSlice:face sourceLevel:level sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(side, side, 1)
+                     toBuffer:out destinationOffset:offset destinationBytesPerRow:side * 4 destinationBytesPerImage:side * side * 4];
+        offset += side * side * 4;
+    }
+    [blit endEncoding];
+    MCWaitForCommandBuffer(commandBuffer);
+    const uint32_t *got = static_cast<const uint32_t *>(out.contents);
+    for (int face = 0; face < Faces; face++) for (int level = 0; level < Levels; level++) {
+        const uint32_t side = Side >> level;
+        for (uint32_t i = 0; i < side * side; i++, got++)
+            MCRequire(*got == texel(face, level, i), [NSString stringWithFormat:@"%@, face %d, level %d, texel %u,%u: 0x%08x, not 0x%08x",
+                                                      name, face, level, i % side, i / side, *got, texel(face, level, i)]);
+    }
+}
+static void MCTest48(MCContext *context) {
+    MCCheckExactCopies(context, MTLPixelFormatRGBA8Snorm, @"RGBA8Snorm", [](uint32_t x) { return x; });
+    // Mantissas with red's top bit set, exponents 10 to 25: the one way to write each colour.
+    const auto shared = [](uint32_t x) { return (x & 0x07ffffffu) | 0x100u | (10u + ((x >> 27) & 15u)) << 27; };
+    MCCheckExactCopies(context, MTLPixelFormatRGB9E5Float, @"RGB9E5Float", shared);
+    enum { Side = 128 };
+    MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGB9E5Float width:Side height:Side mipmapped:YES];
+    descriptor.mipmapLevelCount = 2;
+    descriptor.usage = MTLTextureUsageShaderRead;
+    descriptor.storageMode = MTLStorageModeShared;
+    id<MTLTexture> texture = [context.device newTextureWithDescriptor:descriptor];
+    MCRequire(texture != nil, @"newTextureWithDescriptor returned nil");
+    std::vector<uint32_t> texels(Side * Side);
+    const auto block = [&](uint32_t x, uint32_t y) { return shared((y * (Side / 2) + x + 1) * 2654435761u); };
+    for (uint32_t y = 0; y < Side; y++) for (uint32_t x = 0; x < Side; x++) texels[y * Side + x] = block(x / 2, y / 2);
+    [texture replaceRegion:MTLRegionMake2D(0, 0, Side, Side) mipmapLevel:0 withBytes:texels.data() bytesPerRow:Side * 4];
+    id<MTLBuffer> out = MCBuffer(context, Side * Side, MTLResourceStorageModeShared);
+    id<MTLCommandBuffer> commandBuffer = [context.queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
+    MCRequire(blit != nil, @"blitCommandEncoder returned nil");
+    [blit generateMipmapsForTexture:texture];
+    [blit copyFromTexture:texture sourceSlice:0 sourceLevel:1 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(Side / 2, Side / 2, 1)
+                 toBuffer:out destinationOffset:0 destinationBytesPerRow:Side * 2 destinationBytesPerImage:Side * Side];
+    [blit endEncoding];
+    MCWaitForCommandBuffer(commandBuffer);
+    const uint32_t *got = static_cast<const uint32_t *>(out.contents);
+    for (uint32_t y = 0; y < Side / 2; y++) for (uint32_t x = 0; x < Side / 2; x++) {
+        const uint32_t g = got[y * (Side / 2) + x], w = block(x, y);
+        bool near = g >> 27 == w >> 27;
+        for (int c = 0; c < 3; c++) near = near && std::abs((int)(g >> 9 * c & 511) - (int)(w >> 9 * c & 511)) <= 1;
+        MCRequire(near, [NSString stringWithFormat:@"RGB9E5Float mipmap, texel %u,%u: 0x%08x, not 0x%08x", x, y, g, w]);
+    }
+}
+
 // The integer functions against the same arithmetic in 64 bits, or 128 for the products.
 template <typename T> static void MCCheckIntegerFunctions(MCContext *context, NSString *name) {
     using Limits = std::numeric_limits<T>;
@@ -3148,6 +3227,7 @@ static NSArray<NSString *> *MCCaseNames(void) {
         @"45 integer functions: saturating, halving, high half, max3 and min3",
         @"46 an index check without rasterization that writes the next draw's indirect arguments (WebGPU)",
         @"47 indirect command buffers: draws the CPU encodes and shaders change (WebGPU render bundles)",
+        @"48 exact texture copies: RGB9E5 and RGBA8Snorm cubes, and RGB9E5 mipmaps",
     ];
 }
 
@@ -3220,6 +3300,8 @@ static NSArray<NSArray<NSString *> *> *MCCaseSelectors(void) {
           @"drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:"],
         @[@"newIndirectCommandBufferWithDescriptor:maxCommandCount:options:", @"setIndirectCommandBuffer:atIndex:", @"executeCommandsInBuffer:withRange:",
           @"copyIndirectCommandBuffer:sourceRange:destination:destinationIndex:", @"resetCommandsInBuffer:withRange:"],
+        @[@"replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:",
+          @"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:", @"generateMipmapsForTexture:"],
     ];
 }
 
@@ -3272,6 +3354,7 @@ static void MCRunCaseBody(MCContext *context, NSUInteger index) {
         case 44: MCTest45(context); break;
         case 45: MCTest46(context); break;
         case 46: MCTest47(context); break;
+        case 47: MCTest48(context); break;
         default: MCRequire(NO, @"invalid fixed test index");
     }
 }
