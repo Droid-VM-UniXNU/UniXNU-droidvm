@@ -224,9 +224,14 @@ volatile uint64_t droidvm_surface_read_waits[4];
 // The process whose display holds the display's swaps wait for (the render server; 0 before its first hold): a swap waits for
 // that process's GPU work only (droidvm_virtgpu_finished_by).
 volatile int droidvm_virtgpu_compositor_pid;
-// XNU's iokit_user_client_trap calls it before each trap (droidvm-surface-gpu-wait.patch); this weak definition keeps a kernel
-// without the patch linking.
-__attribute__((weak)) void (*volatile droidvm_user_client_trap_hook)(IOUserClient *, uint32_t, uintptr_t, uintptr_t);
+// XNU's iokit_user_client_trap calls it before each trap (droidvm-surface-gpu-wait.patch, iPadOS 27's). XNU's own variable: this
+// driver is a kext, and a definition here, weak or not, would be another variable that XNU never reads.
+#ifndef DROIDVM_SURFACE_LOCK_HOOK
+#define DROIDVM_SURFACE_LOCK_HOOK 0   // a kernel without the patch
+#endif
+#if DROIDVM_SURFACE_LOCK_HOOK
+extern void (*volatile droidvm_user_client_trap_hook)(IOUserClient *, uint32_t, uintptr_t, uintptr_t);
+#endif
 // Guest memory the clients' blobs hold now: bytes of pages this driver allocated, bytes of the callers' own pages it wired
 // (CREATE_BLOB_USER), and how many blobs of each; and the same per client slot, with the process that made the connection.
 volatile uint64_t droidvm_virtgpu_live[4];
@@ -958,7 +963,7 @@ void waitSurface(uint32_t surface, bool write) {
 }
 // Before each user client trap (XNU's iokit_user_client_trap): IOSurfaceRootUserClient's lock trap {surface ID, options, &seed}
 // waits for the GPU; kIOSurfaceLockAvoidSync asks it not to.
-void surfaceTrap(IOUserClient *client, uint32_t index, uintptr_t surface, uintptr_t options) {
+[[maybe_unused]] void surfaceTrap(IOUserClient *client, uint32_t index, uintptr_t surface, uintptr_t options) {
     const OSMetaClass *meta = client ? client->getMetaClass() : nullptr;
     if (!meta) return;
     if (meta != gSurfaceClientMeta) {
@@ -1009,13 +1014,15 @@ void awaitWriters(Client *c, uint64_t ticket) {
         if (waited > droidvm_surface_read_waits[3]) droidvm_surface_read_waits[3] = waited;
     }
 }
-// What a caller asks of surfaceAccess in the pad word: wait for the writers of its ticket's read surfaces (awaitWriters), or
-// whether this kernel does (the answer is SurfaceWaitAnswer; an older one began a ticket of no surfaces, which the caller ends).
-enum : uint32_t { SurfaceAwaitWriters = 1, SurfaceAskAwait = 2 };
+// What a caller asks of surfaceAccess in the pad word: wait for the writers of its ticket's read surfaces (awaitWriters), whether
+// this kernel does that (the answer is SurfaceWaitAnswer), or whether its IOSurfaceLock waits for the tickets (SurfaceLockAnswer; 0
+// where the lock trap has no hook). A kernel that does not know the question begins a ticket of no surfaces, which the caller ends.
+enum : uint32_t { SurfaceAwaitWriters = 1, SurfaceAskAwait = 2, SurfaceAskLock = 3 };
 constexpr uint64_t SurfaceWaitAnswer = 0x5265616457616974ULL;   // "ReadWait"
+constexpr uint64_t SurfaceLockAnswer = 0x4c6f636b57616974ULL;   // "LockWait"
 // OpSurfaceAccess. In: {ticket, count, pad} then count records {IOSurface ID, written}; out: the ticket. Ticket 0 begins one with
 // these surfaces; a ticket of the caller's adds them to it; a ticket with no surfaces ends it. pad SurfaceAwaitWriters with a
-// ticket and no surfaces waits for the writers of its read surfaces instead; pad SurfaceAskAwait answers SurfaceWaitAnswer.
+// ticket and no surfaces waits for the writers of its read surfaces instead; SurfaceAskAwait and SurfaceAskLock only ask.
 IOReturn surfaceAccess(Client *c, const void *in, size_t inSize, uint64_t &answer) {
     struct Head { uint64_t ticket; uint32_t count, pad; };
     struct Record { uint32_t surface, written; };
@@ -1025,7 +1032,13 @@ IOReturn surfaceAccess(Client *c, const void *in, size_t inSize, uint64_t &answe
     if (head.count > MaxSurfacesPerCall || inSize != sizeof head + head.count * sizeof(Record)) return kIOReturnBadArgument;
     IOLock *lock = surfaceLock();
     if (!lock) return kIOReturnNoMemory;
+#if DROIDVM_SURFACE_LOCK_HOOK
     if (!droidvm_user_client_trap_hook) droidvm_user_client_trap_hook = &surfaceTrap;   // locks wait once there is work to wait for
+#endif
+    if (head.pad == SurfaceAskLock && !head.ticket && !head.count) {
+        answer = DROIDVM_SURFACE_LOCK_HOOK ? SurfaceLockAnswer : 0;
+        return kIOReturnSuccess;
+    }
     if (head.pad == SurfaceAskAwait && !head.ticket && !head.count) { answer = SurfaceWaitAnswer; return kIOReturnSuccess; }
     if (head.pad == SurfaceAwaitWriters) {
         if (!head.ticket || head.count) return kIOReturnBadArgument;

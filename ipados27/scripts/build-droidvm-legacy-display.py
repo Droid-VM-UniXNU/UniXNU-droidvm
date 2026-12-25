@@ -398,8 +398,10 @@ virtio_gpu_sources = [ROOT / 'kits/droidvm' / name for name in ('DroidVMVirtioGp
 virtio_gpu_objects = []
 for gpu_source in virtio_gpu_sources:
     # Its queues and command buffers (about 9 MiB) come from a contiguous allocation (DROIDVM_VIRTIO_GPU_DYNAMIC): the native
-    # __DATA must fit the original kernel's slot of the fileset.
-    compile_cpp(gpu_source, OUT / (gpu_source.stem + '.o'), ('-I', str(ROOT / 'drivers/Adreno740'), '-DDROIDVM_VIRTIO_GPU_DYNAMIC=1'))
+    # __DATA must fit the original kernel's slot of the fileset. IOSurfaceLock waits for the GPU through the hook of
+    # ipados.series' droidvm-surface-gpu-wait.patch.
+    compile_cpp(gpu_source, OUT / (gpu_source.stem + '.o'), ('-I', str(ROOT / 'drivers/Adreno740'), '-DDROIDVM_VIRTIO_GPU_DYNAMIC=1',
+                                                             '-DDROIDVM_SURFACE_LOCK_HOOK=1'))
     virtio_gpu_objects.append(OUT / (gpu_source.stem + '.o'))
 gpu_objects = [ROOT / p for p in json.loads((ROOT / 'build/droidvm-gpu/objects.json').read_text())]
 gpu_sources = [ROOT / p for p in json.loads((ROOT / 'build/droidvm-gpu/sources.json').read_text())]

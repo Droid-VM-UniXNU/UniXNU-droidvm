@@ -73,7 +73,8 @@ class Object:
                 strings = bytes(data[stroff:stroff + strsize])
                 for i in range(nsyms):
                     strx, kind_, sect, desc, value = struct.unpack_from('<IBBHQ', data, symoff + i * 16)
-                    self.symbols.append({'name': strings[strx:strings.index(b'\0', strx)].decode(), 'type': kind_, 'sect': sect, 'value': value})
+                    self.symbols.append({'name': strings[strx:strings.index(b'\0', strx)].decode(), 'type': kind_, 'sect': sect,
+                                         'desc': desc, 'value': value})
             offset += length
 
     def placed(self):
@@ -163,6 +164,9 @@ def link(objects, resolve, allocate, header_reserve, data_reserve, start_symbol,
                 sect = obj.sections[symbol['sect'] - 1]
                 if (id(obj), sect['index']) in placement:
                     defined[symbol['name']] = placement[(id(obj), sect['index'])] + symbol['value'] - sect['addr']
+                    # N_WEAK_DEF: a static link would make it one variable with the kernel's; here each side would have its own
+                    if symbol['desc'] & 0x80 and sect['segment'] == '__DATA' and resolve(symbol['name']) is not None:
+                        raise LinkError(f'{symbol["name"]}: a weak variable the kernel defines as well (declare it extern)')
             elif 'address' in symbol:
                 defined[symbol['name']] = symbol['address']
 
