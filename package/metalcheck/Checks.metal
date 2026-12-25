@@ -197,3 +197,24 @@ vertex void mc_index_clamp_vertex(uint vertexID [[vertex_id]], device const usho
                                   device uint *arguments [[buffer(1)]], constant MCIndexLimit &limit [[buffer(2)]]) {
     if (addsat(uint(indices[vertexID]), limit.baseVertex) >= limit.vertices) arguments[1] = 0;
 }
+
+// Case 47: commands that shaders write in an indirect command buffer, which an argument buffer holds. The vertex function is WebKit's
+// check of the indices of a render bundle's draws: a draw with an index past the vertices becomes one without indices.
+struct MCCommands { device uint *outside [[id(0)]]; command_buffer commands [[id(1)]]; };
+struct MCCommandCheck { uint vertices; uint command; };
+vertex void mc_command_clamp_vertex(uint vertexID [[vertex_id]], device const ushort *indices [[buffer(0)]],
+                                    device const MCCommands &target [[buffer(1)]], constant MCCommandCheck &check [[buffer(2)]]) {
+    if (uint(indices[vertexID]) >= check.vertices) {
+        *target.outside = 1;
+        render_command command(target.commands, check.command);
+        command.draw_indexed_primitives(primitive_type::triangle, 0u, indices, 1u, 0u, 0u);
+    }
+}
+// Quad i's draw for i = 0, 2: an indexed one from the middle of the index buffer, and one without indices; command 1 is reset.
+kernel void mc_command_encode(device const ushort *indices [[buffer(0)]], device const MCCommands &target [[buffer(1)]],
+                              uint i [[thread_position_in_grid]]) {
+    render_command command(target.commands, i);
+    if (i == 0) command.draw_indexed_primitives(primitive_type::triangle, 6u, indices + 6, 1u, 0u, 0u);
+    else if (i == 1) command.reset();
+    else if (i == 2) command.draw_primitives(primitive_type::triangle_strip, 8u, 4u, 1u, 0u);
+}

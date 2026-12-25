@@ -2946,6 +2946,159 @@ static void MCTest46(MCContext *context) {
     }
 }
 
+// Indirect command buffers as WebKit's render bundles use them: the CPU encodes a draw per command, each with its own pipeline state and
+// vertex buffer; a vertex function takes back the draw with a bad index before the commands run in the same pass; the next command buffer
+// runs them again without a check. Then a kernel encodes commands, and the blit encoder resets and copies some.
+static void MCTest47(MCContext *context) {
+    if (![context.device supportsFamily:MTLGPUFamilyApple3] && ![context.device supportsFamily:MTLGPUFamilyMac2]) {
+        MCSkip(@"no indirect command buffers");
+    }
+    const NSUInteger width = 64, height = 32;
+    // Quads 0 and 1 are drawn with indices (a triangle list), quads 2 and 3 as strips.
+    const float left[4] = {-1.0f, -0.5f, 0.0f, 0.5f};
+    simd_float2 positions[16];
+    for (int q = 0; q < 4; q++) {
+        const float l = left[q], r = l + 0.5f;
+        const simd_float2 list[4] = {{l, -1}, {r, -1}, {r, 1}, {l, 1}}, strip[4] = {{l, -1}, {r, -1}, {l, 1}, {r, 1}};
+        std::memcpy(positions + 4 * q, q < 2 ? list : strip, sizeof(list));
+    }
+    const uint16_t indices[12] = {0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7};
+    id<MTLBuffer> vertices = MCBuffer(context, sizeof(positions), MTLResourceStorageModeShared);
+    id<MTLBuffer> indexBuffer = MCBuffer(context, sizeof(indices), MTLResourceStorageModeShared);
+    std::memcpy(vertices.contents, positions, sizeof(positions));
+    std::memcpy(indexBuffer.contents, indices, sizeof(indices));
+    id<MTLTexture> color = MCTexture(context, MTLPixelFormatRGBA8Unorm, width, height, MTLStorageModePrivate, MTLTextureUsageRenderTarget, NO);
+    id<MTLRenderPipelineState> draws[2];
+    for (int i = 0; i < 2; i++) {
+        MTLRenderPipelineDescriptor *descriptor = [[MTLRenderPipelineDescriptor alloc] init];
+        descriptor.vertexFunction = MCFunction(context, @"mc_quad_vertex");
+        descriptor.fragmentFunction = MCFunction(context, i ? @"mc_blue_fragment" : @"mc_red_fragment");
+        descriptor.vertexDescriptor = MCQuadVertexDescriptor();
+        descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        descriptor.supportIndirectCommandBuffers = YES;
+        draws[i] = MCRenderPipeline(context, descriptor, @"quad for indirect command buffers");
+        MCRequire(draws[i].supportIndirectCommandBuffers, @"the pipeline state does not support indirect command buffers");
+    }
+    id<MTLFunction> clampFunction = MCFunction(context, @"mc_command_clamp_vertex");
+    MTLRenderPipelineDescriptor *descriptor = [[MTLRenderPipelineDescriptor alloc] init];
+    descriptor.vertexFunction = clampFunction;
+    descriptor.rasterizationEnabled = NO;
+    descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    id<MTLRenderPipelineState> clamp = MCRenderPipeline(context, descriptor, @"index check that writes commands");
+    id<MTLComputePipelineState> encode = MCComputePipeline(context, @"mc_command_encode");
+
+    MTLIndirectCommandBufferDescriptor *commandsDescriptor = [[MTLIndirectCommandBufferDescriptor alloc] init];
+    commandsDescriptor.commandTypes = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
+    commandsDescriptor.inheritBuffers = NO;
+    commandsDescriptor.inheritPipelineState = NO;
+    commandsDescriptor.maxVertexBufferBindCount = 4;
+    commandsDescriptor.maxFragmentBufferBindCount = 4;
+    id<MTLIndirectCommandBuffer> commands = [context.device newIndirectCommandBufferWithDescriptor:commandsDescriptor maxCommandCount:4
+                                                                                          options:MTLResourceStorageModeShared];
+    id<MTLIndirectCommandBuffer> copy = [context.device newIndirectCommandBufferWithDescriptor:commandsDescriptor maxCommandCount:4
+                                                                                      options:MTLResourceStorageModeShared];
+    MCRequire(commands != nil && copy != nil, @"newIndirectCommandBufferWithDescriptor: returned nil");
+    MCRequire(commands.size == 4, @"the indirect command buffer has another size than asked for");
+    id<MTLArgumentEncoder> argumentEncoder = [clampFunction newArgumentEncoderWithBufferIndex:1];
+    MCRequire(argumentEncoder != nil && argumentEncoder.encodedLength == 16,
+              [NSString stringWithFormat:@"the container's encoded length is %lu, not 16", (unsigned long)argumentEncoder.encodedLength]);
+    id<MTLBuffer> outside = MCBuffer(context, 16, MTLResourceStorageModeShared);
+    id<MTLBuffer> container = MCBuffer(context, 16, MTLResourceStorageModeShared);
+    [argumentEncoder setArgumentBuffer:container offset:0];
+    [argumentEncoder setBuffer:outside offset:0 atIndex:0];
+    [argumentEncoder setIndirectCommandBuffer:commands atIndex:1];
+
+    for (NSUInteger i = 0; i < 3; i++) {
+        id<MTLIndirectRenderCommand> command = [commands indirectRenderCommandAtIndex:i];
+        [command setRenderPipelineState:draws[i == 2]];
+        [command setVertexBuffer:vertices offset:0 atIndex:0];
+        if (i < 2) {
+            [command drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16 indexBuffer:indexBuffer
+                         indexBufferOffset:12 * i instanceCount:1 baseVertex:0 baseInstance:0];
+        } else {
+            [command drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:8 vertexCount:4 instanceCount:1 baseInstance:0];
+        }
+    }
+
+    // What the four quads show after a step: '-' the clear colour, 'r' and 'b' the colours of the two pipeline states.
+    const auto run = [&](const char *what, const char *want, id<MTLIndirectCommandBuffer> which, void (^before)(id<MTLCommandBuffer>),
+                         void (^first)(id<MTLRenderCommandEncoder>), BOOL ownDrawAfter) {
+        id<MTLCommandBuffer> commandBuffer = [context.queue commandBuffer];
+        MCRequire(commandBuffer != nil, @"commandBuffer returned nil");
+        if (before) before(commandBuffer);
+        MTLRenderPassDescriptor *renderPass = MCRenderPass(color, MTLLoadActionClear, MTLStoreActionStore);
+        renderPass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+        id<MTLRenderCommandEncoder> encoder = [commandBuffer renderCommandEncoderWithDescriptor:renderPass];
+        MCRequire(encoder != nil, @"renderCommandEncoderWithDescriptor: returned nil");
+        [encoder useResource:vertices usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+        [encoder useResource:indexBuffer usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+        if (first) first(encoder);
+        if (ownDrawAfter) {
+            [encoder setRenderPipelineState:draws[1]];
+            [encoder setVertexBuffer:vertices offset:0 atIndex:0];
+        }
+        [encoder executeCommandsInBuffer:which withRange:NSMakeRange(0, 4)];
+        if (ownDrawAfter) [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:12 vertexCount:4];
+        [encoder endEncoding];
+        MCWaitForCommandBuffer(commandBuffer);
+        NSData *readback = MCReadPrivateTexture(context, color, 0, 0);
+        const uint8_t red[4] = {255, 0, 0, 255}, blue[4] = {0, 0, 255, 255}, black[4] = {0, 0, 0, 255};
+        const NSUInteger rowBytes = MCAlign(width * 4, 256);
+        for (NSUInteger y = 0; y < height; y++) for (NSUInteger x = 0; x < width; x++) {
+            const char c = want[x * 4 / width];
+            MCRequirePixel(readback, rowBytes, x, y, c == 'r' ? red : c == 'b' ? blue : black, 0, [NSString stringWithUTF8String:what]);
+        }
+    };
+    const auto check = [&](id<MTLRenderCommandEncoder> encoder, uint32_t command, uint32_t limit) {
+        const uint32_t arguments[2] = {limit, command};
+        [encoder setRenderPipelineState:clamp];
+        [encoder useResource:outside usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:MTLRenderStageVertex];
+        [encoder useResource:commands usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:MTLRenderStageVertex];
+        [encoder setVertexBuffer:indexBuffer offset:12 * command atIndex:0];
+        [encoder setVertexBuffer:container offset:0 atIndex:1];
+        [encoder setVertexBytes:arguments length:sizeof(arguments) atIndex:2];
+        [encoder drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:6];
+    };
+    uint32_t *flag = static_cast<uint32_t *>(outside.contents);
+    *flag = 0;
+    run("commands the CPU encoded", "rrb-", commands, nil, nil, NO);
+    run("the encoder's own draw after the commands", "rrbb", commands, nil, nil, YES);
+    run("commands a vertex function found good", "rrb-", commands, nil, ^(id<MTLRenderCommandEncoder> encoder) {
+        check(encoder, 0, 8);
+        check(encoder, 1, 8);
+        [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:MTLRenderStageVertex beforeStages:MTLRenderStageVertex];
+    }, NO);
+    MCRequire(*flag == 0, @"the index check wrote its flag for good indices");
+    run("a command a vertex function took back in the same pass", "r-b-", commands, nil, ^(id<MTLRenderCommandEncoder> encoder) {
+        check(encoder, 0, 7);
+        check(encoder, 1, 7);
+        [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:MTLRenderStageVertex beforeStages:MTLRenderStageVertex];
+    }, NO);
+    MCRequire(*flag == 1, @"the index check did not write its flag for an index past the vertices");
+    run("the commands again in the next command buffer", "r-b-", commands, nil, nil, NO);
+    run("commands a kernel encoded", "-rb-", commands, ^(id<MTLCommandBuffer> commandBuffer) {
+        id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
+        [encoder setComputePipelineState:encode];
+        [encoder useResource:commands usage:MTLResourceUsageWrite];
+        [encoder useResource:indexBuffer usage:MTLResourceUsageRead];
+        [encoder setBuffer:indexBuffer offset:0 atIndex:0];
+        [encoder setBuffer:container offset:0 atIndex:1];
+        [encoder dispatchThreads:MTLSizeMake(3, 1, 1) threadsPerThreadgroup:MTLSizeMake(3, 1, 1)];
+        [encoder endEncoding];
+    }, nil, NO);
+    run("a copy of the commands", "-rb-", copy, ^(id<MTLCommandBuffer> commandBuffer) {
+        id<MTLBlitCommandEncoder> encoder = [commandBuffer blitCommandEncoder];
+        [encoder copyIndirectCommandBuffer:commands sourceRange:NSMakeRange(0, 4) destination:copy destinationIndex:0];
+        [encoder endEncoding];
+    }, nil, NO);
+    run("the commands after a reset of the first two", "--b-", commands, ^(id<MTLCommandBuffer> commandBuffer) {
+        id<MTLBlitCommandEncoder> encoder = [commandBuffer blitCommandEncoder];
+        [encoder resetCommandsInBuffer:commands withRange:NSMakeRange(0, 2)];
+        [encoder endEncoding];
+    }, nil, NO);
+    run("the copy after that reset", "-rb-", copy, nil, nil, NO);
+}
+
 static NSArray<NSString *> *MCCaseNames(void) {
     return @[
         @"01 shared buffer contents read/write",
@@ -2994,6 +3147,7 @@ static NSArray<NSString *> *MCCaseNames(void) {
         @"44 a texture written with replaceRegion and read at once by work of another queue",
         @"45 integer functions: saturating, halving, high half, max3 and min3",
         @"46 an index check without rasterization that writes the next draw's indirect arguments (WebGPU)",
+        @"47 indirect command buffers: draws the CPU encodes and shaders change (WebGPU render bundles)",
     ];
 }
 
@@ -3064,6 +3218,8 @@ static NSArray<NSArray<NSString *> *> *MCCaseSelectors(void) {
         @[@"metal::addsat", @"metal::subsat", @"metal::hadd", @"metal::rhadd", @"metal::mulhi", @"metal::madhi", @"metal::madsat", @"metal::max3", @"metal::min3"],
         @[@"MTLRenderPipelineDescriptor.rasterizationEnabled", @"memoryBarrierWithScope:afterStages:beforeStages:",
           @"drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:"],
+        @[@"newIndirectCommandBufferWithDescriptor:maxCommandCount:options:", @"setIndirectCommandBuffer:atIndex:", @"executeCommandsInBuffer:withRange:",
+          @"copyIndirectCommandBuffer:sourceRange:destination:destinationIndex:", @"resetCommandsInBuffer:withRange:"],
     ];
 }
 
@@ -3115,6 +3271,7 @@ static void MCRunCaseBody(MCContext *context, NSUInteger index) {
         case 43: MCTest44(context); break;
         case 44: MCTest45(context); break;
         case 45: MCTest46(context); break;
+        case 46: MCTest47(context); break;
         default: MCRequire(NO, @"invalid fixed test index");
     }
 }
